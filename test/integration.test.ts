@@ -30,23 +30,23 @@ test('PostgreSQL integration: migrations, seed, auth, moderation, isolation and 
   const app = await buildApp({ db })
   t.after(() => app.close())
   const password = `Test-${randomUUID()}`
-  const safeKeys = ['address', 'email', 'id', 'name', 'phone', 'role', 'shopName', 'status']
+  const safeKeys = ['address', 'id', 'name', 'phone', 'role', 'shopName', 'status']
   const request = async (method: 'GET' | 'POST' | 'PATCH', path: string, token?: string, payload?: Record<string, unknown>, status = 200) => {
     const response = await app.inject({ method, url: `/api${path}`, ...(token ? { headers: { authorization: `Bearer ${token}` } } : {}), ...(payload !== undefined ? { payload } : {}) })
     assert.equal(response.statusCode, status, `${method} ${path}: ${response.body}`)
     return response.json()
   }
-  const register = (email: string) => request('POST', '/auth/register', undefined, { name: 'کاربر نمونه', email, password }, 201)
-  const createVendor = async (email: string, shopName: string) => {
-    await db.user.create({ data: { name: 'فروشنده نمونه', email, passwordHash: await hashPassword(password), role: 'VENDOR', status: 'PENDING', shopName } })
-    return request('POST', '/auth/login', undefined, { email, password })
+  const register = (phone: string) => request('POST', '/auth/register', undefined, { name: 'کاربر نمونه', phone, password }, 201)
+  const createVendor = async (phone: string, shopName: string) => {
+    await db.user.create({ data: { name: 'فروشنده نمونه', phone, passwordHash: await hashPassword(password), role: 'VENDOR', status: 'PENDING', shopName } })
+    return request('POST', '/auth/login', undefined, { phone, password })
   }
-  const customer = await register('buyer@example.com')
-  const stranger = await register('stranger@example.com')
-  const vendor = await createVendor('vendor@example.com', 'فروشگاه نمونه')
-  const otherVendor = await createVendor('vendor2@example.com', 'فروشگاه دوم')
-  await db.user.create({ data: { name: 'مدیر', email: 'admin@example.com', passwordHash: await hashPassword(password), role: 'ADMIN' } })
-  const admin = await request('POST', '/auth/login', undefined, { email: 'admin@example.com', password })
+  const customer = await register('09121111111')
+  const stranger = await register('09121111112')
+  const vendor = await createVendor('09121111113', 'فروشگاه نمونه')
+  const otherVendor = await createVendor('09121111114', 'فروشگاه دوم')
+  await db.user.create({ data: { name: 'مدیر', phone: '09121111115', passwordHash: await hashPassword(password), role: 'ADMIN' } })
+  const admin = await request('POST', '/auth/login', undefined, { phone: '09121111115', password })
 
   await t.test('registration/login store only hashes and pending vendors cannot manage listings', async () => {
     assert.deepEqual(Object.keys(customer.user).sort(), safeKeys)
@@ -55,9 +55,9 @@ test('PostgreSQL integration: migrations, seed, auth, moderation, isolation and 
     const stored = await db.user.findUniqueOrThrow({ where: { id: customer.user.id } })
     assert.notEqual(stored.passwordHash, password)
     assert.equal((await db.session.findUniqueOrThrow({ where: { tokenHash: hashToken(customer.token) } })).userId, stored.id)
-    await request('POST', '/auth/register', undefined, { name: 'duplicate', email: 'BUYER@example.com', password }, 409)
-    await request('POST', '/auth/register', undefined, { name: 'privileged', email: 'privileged@example.com', password, role: 'VENDOR' }, 400)
-    await request('POST', '/auth/login', undefined, { email: stored.email, password: 'wrong-password' }, 401)
+    await request('POST', '/auth/register', undefined, { name: 'duplicate', phone: '09121111111', password }, 409)
+    await request('POST', '/auth/register', undefined, { name: 'privileged', phone: '09121111116', password, role: 'VENDOR' }, 400)
+    await request('POST', '/auth/login', undefined, { phone: stored.phone, password: 'wrong-password' }, 401)
     await request('GET', '/vendor/products', vendor.token, undefined, 403)
     await request('PATCH', '/admin/users/' + vendor.user.id, admin.token, { status: 'ACTIVE' })
     await request('PATCH', '/admin/users/' + otherVendor.user.id, admin.token, { status: 'ACTIVE' })
@@ -89,7 +89,6 @@ test('PostgreSQL integration: migrations, seed, auth, moderation, isolation and 
     const detail = await request('GET', '/products/' + product.slug)
     assert.equal(detail.fitments[0].variant.model.make.id, make.id)
     assert.equal(detail.vendor.id, vendor.user.id)
-    assert.equal('email' in detail.vendor, false)
     assert.equal((await request('GET', '/vehicles'))[0].models[0].variants[0].id, variant.id)
     assert.equal((await request('GET', '/catalog/' + variant.id)).products.length, 2)
     assert.equal((await request('GET', '/search?q=TEST-1')).products.length, 1)

@@ -40,12 +40,11 @@ enum PaymentMethod {
 model User {
   id           String     @id @default(cuid())
   name         String
-  email        String     @unique
+  phone        String     @unique
   passwordHash String
   role         Role       @default(CUSTOMER)
   status       UserStatus @default(ACTIVE)
   shopName     String?
-  phone        String?
   address      String?
   sessions     Session[]
   products     Product[]
@@ -250,6 +249,7 @@ model Product {
   orderItems    OrderItem[]
   categoryId    String
   category      Category        @relation(fields: [categoryId], references: [id])
+  images       ProductImage[]
   fitments      ProductFitment[]
   specifications ProductSpecification[]
   createdAt     DateTime        @default(now())
@@ -258,6 +258,17 @@ model Product {
   @@index([brand])
   @@index([vendorId, status])
   @@index([status, createdAt])
+}
+
+model ProductImage {
+  id        String   @id @default(cuid())
+  productId String
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  url       String
+  position  Int      @default(0)
+  createdAt DateTime @default(now())
+  @@unique([productId, position])
+  @@index([productId])
 }
 
 model ProductFitment {

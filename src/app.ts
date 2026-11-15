@@ -16,7 +16,7 @@ export async function buildApp(options: { db?: PrismaClient; logger?: boolean } 
     if (error instanceof ZodError) return reply.code(400).send({ message: 'اطلاعات واردشده معتبر نیست؛ فیلدها و مقادیر را بررسی کنید' })
     if (error instanceof HttpError) return reply.code(error.statusCode).send({ message: error.message })
     if (error instanceof Prisma.PrismaClientKnownRequestError) {
-      if (error.code === 'P2002') return reply.code(409).send({ message: 'ایمیل، کد کالا یا شناسه واردشده قبلاً ثبت شده است' })
+      if (error.code === 'P2002') return reply.code(409).send({ message: 'شماره تلفن، کد کالا یا شناسه واردشده قبلاً ثبت شده است' })
       if (error.code === 'P2025') return reply.code(404).send({ message: 'اطلاعات موردنظر پیدا نشد' })
       if (error.code === 'P2003') return reply.code(400).send({ message: 'اطلاعات مرتبط معتبر نیست' })
       if (error.code === 'P2034' || error.code === 'P2028') return reply.code(409).send({ message: 'تداخل هم‌زمانی رخ داد؛ دوباره تلاش کنید' })

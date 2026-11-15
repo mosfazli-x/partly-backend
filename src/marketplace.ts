@@ -5,9 +5,9 @@ import { checkout } from './validation.js'
 import type { z } from 'zod'
 
 export const publicProductWhere: Prisma.ProductWhereInput = { status: 'ACTIVE', OR: [{ vendorId: null }, { vendor: { is: { status: 'ACTIVE', role: 'VENDOR' } } }] }
-export const userSelect = { id: true, name: true, email: true, role: true, status: true, shopName: true, phone: true, address: true } as const
+export const userSelect = { id: true, name: true, role: true, status: true, shopName: true, phone: true, address: true } as const
 export const vendorSelect = { id: true, name: true, shopName: true } as const
-export const productInclude = { category: true, specifications: true, fitments: { include: { variant: { include: { model: { include: { make: true } } } } } }, vendor: { select: vendorSelect } } as const
+export const productInclude = { category: true, specifications: true, fitments: { include: { variant: { include: { model: { include: { make: true } } } } } }, vendor: { select: vendorSelect }, images: { orderBy: { position: 'asc' } } } as const
 export const orderInclude = { items: true, user: { select: userSelect } } as const
 
 // Prisma Decimal's default JSON serialization is a string; the API contract uses actual toman numbers.

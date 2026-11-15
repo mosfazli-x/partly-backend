@@ -30,9 +30,9 @@ test('opaque sessions have 256 bits of randomness and only a SHA256 digest is pe
   assert.notEqual(hashToken(token), token)
 })
 
-test('registration is customer-only and normalizes email', () => {
-  const base = { name: 'کاربر', email: ' TEST@example.com ', password: 'a-strong-password' }
-  assert.equal(v.registration.parse(base).email, 'test@example.com')
+test('registration is customer-only and normalizes phone', () => {
+  const base = { name: 'کاربر', phone: ' 0912-345-6789 ', password: 'a-strong-password' }
+  assert.equal(v.registration.parse(base).phone, '0912-345-6789')
   for (const changes of [{ role: 'ADMIN' }, { role: 'VENDOR' }, { role: 'CUSTOMER' }, { status: 'ACTIVE' }, { password: 'short' }, { shopName: 'فروشگاه' }]) {
     assert.equal(v.registration.safeParse({ ...base, ...changes }).success, false)
   }
@@ -96,7 +96,7 @@ test('fulfillment transitions are forward-only, cancellation terminal, mixed ven
 })
 
 test('vendor projection removes other vendors items, totals and buyer account', () => {
-  const order = { id: 'o1', total: new Prisma.Decimal(999999), user: { email: 'private@example.com' }, items: [
+  const order = { id: 'o1', total: new Prisma.Decimal(999999), user: { phone: '09121111111' }, items: [
     { vendorId: 'v1', price: new Prisma.Decimal(850000), quantity: 2, status: 'PENDING' as const },
     { vendorId: 'v2', price: new Prisma.Decimal(1), quantity: 1, status: 'DELIVERED' as const },
   ] }

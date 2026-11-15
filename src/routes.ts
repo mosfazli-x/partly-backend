@@ -58,15 +58,15 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
   app.post('/api/auth/register', { preHandler: throttle }, async (r, reply) => {
     const input = v.registration.parse(r.body)
     const passwordHash = await hashPassword(input.password)
-    const user = await db.user.create({ data: { name: input.name, email: input.email, passwordHash, role: 'CUSTOMER', status: 'ACTIVE' } })
+    const user = await db.user.create({ data: { name: input.name, phone: input.phone, passwordHash, role: 'CUSTOMER', status: 'ACTIVE' } })
     reply.code(201)
     return sessionFor(user)
   })
   app.post('/api/auth/login', { preHandler: throttle }, async r => {
     const input = v.credentials.parse(r.body)
-    const user = await db.user.findUnique({ where: { email: input.email } })
+    const user = await db.user.findUnique({ where: { phone: input.phone } })
     const valid = await verifyPassword(input.password, user?.passwordHash ?? dummyHash)
-    if (!valid || !user) return fail(401, 'ایمیل یا رمز عبور نادرست است')
+    if (!valid || !user) return fail(401, 'شماره تلفن یا رمز عبور نادرست است')
     if (user.status === 'SUSPENDED') return fail(403, 'حساب شما تعلیق شده است')
     return sessionFor(user)
   })
@@ -178,6 +178,7 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
   })
 
   app.get('/api/vendor/products', vendorOnly, async r => send(await db.product.findMany({ where: { vendorId: r.user!.id }, include: productInclude, orderBy: { createdAt: 'desc' } })))
+  const galleryOf = (cover: string, extras: string[] = []) => [cover, ...extras.filter(u => u !== cover)]
   const validateRelations = async (tx: Prisma.TransactionClient, input: { categoryId?: string; variantIds?: string[] }) => {
     if (input.categoryId && !await tx.category.findUnique({ where: { id: input.categoryId } })) fail(400, 'دسته‌بندی معتبر نیست')
     if (input.variantIds && (new Set(input.variantIds).size !== input.variantIds.length || await tx.vehicleVariant.count({ where: { id: { in: input.variantIds } } }) !== input.variantIds.length)) fail(400, 'مدل‌های خودرو معتبر نیستند')
@@ -186,8 +187,8 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
     const input = v.listing.parse(r.body)
     const result = await atomic(db, async tx => {
       await validateRelations(tx, input)
-      const { variantIds, ...data } = input
-      return tx.product.create({ data: { ...data, slug: `product-${randomUUID()}`, tags: [], vendorId: r.user!.id, status: 'PENDING', fitments: { create: variantIds.map(variantId => ({ variantId })) } }, include: productInclude })
+      const { variantIds, images, ...data } = input
+      return tx.product.create({ data: { ...data, slug: `product-${randomUUID()}`, tags: [], vendorId: r.user!.id, status: 'PENDING', fitments: { create: variantIds.map(variantId => ({ variantId })) }, images: { create: galleryOf(data.image, images).map((url, position) => ({ url, position })) } }, include: productInclude })
     })
     reply.code(201); return send(result)
   })
@@ -197,10 +198,17 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
       const product = await tx.product.findFirst({ where: { id: productId, vendorId: r.user!.id } })
       if (!product) return fail(404, 'کالا پیدا نشد')
       await validateRelations(tx, input)
-      const { variantIds, ...data } = input
+      const { variantIds, images, image, ...data } = input
       const stockOnly = Object.keys(input).every(k => k === 'stock')
+      const updates: Prisma.ProductUpdateInput = { ...data, ...(stockOnly ? {} : { status: 'PENDING' }), ...(variantIds ? { fitments: { create: variantIds.map(variantId => ({ variantId })) } } : {}) }
+      if (image !== undefined || images !== undefined) {
+        const cover = image ?? product.image
+        updates.image = cover
+        // The gallery is replaced wholesale: cover first, remaining images in order.
+        updates.images = { deleteMany: {}, create: galleryOf(cover, images ?? []).map((url, position) => ({ url, position })) }
+      }
       if (variantIds) await tx.productFitment.deleteMany({ where: { productId } })
-      return tx.product.update({ where: { id: productId }, data: { ...data, ...(stockOnly ? {} : { status: 'PENDING' }), ...(variantIds ? { fitments: { create: variantIds.map(variantId => ({ variantId })) } } : {}) }, include: productInclude })
+      return tx.product.update({ where: { id: productId }, data: updates, include: productInclude })
     }))
   })
   app.get('/api/vendor/orders', vendorOnly, async r => {
@@ -238,8 +246,8 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
     const input = v.listing.parse(r.body)
     const result = await atomic(db, async tx => {
       await validateRelations(tx, input)
-      const { variantIds, ...data } = input
-      return tx.product.create({ data: { ...data, slug: `product-${randomUUID()}`, tags: [], vendorId: null, status: 'ACTIVE', fitments: { create: variantIds.map(variantId => ({ variantId })) } }, include: productInclude })
+      const { variantIds, images, ...data } = input
+      return tx.product.create({ data: { ...data, slug: `product-${randomUUID()}`, tags: [], vendorId: null, status: 'ACTIVE', fitments: { create: variantIds.map(variantId => ({ variantId })) }, images: { create: galleryOf(data.image, images).map((url, position) => ({ url, position })) } }, include: productInclude })
     })
     reply.code(201); return send(result)
   })

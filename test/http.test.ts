@@ -7,7 +7,7 @@ import { publicProductWhere } from '../src/marketplace.js'
 
 test('HTTP contract: authorization, role boundaries, validation and Persian errors', async t => {
   const token = newToken()
-  let user = { id: 'u1', name: 'کاربر', email: 'user@example.com', role: 'CUSTOMER', status: 'ACTIVE', passwordHash: 'never-expose', shopName: null, phone: null, address: null }
+  let user = { id: 'u1', name: 'کاربر', phone: '09121111111', role: 'CUSTOMER', status: 'ACTIVE', passwordHash: 'never-expose', shopName: null, address: null }
   let expiresAt = new Date(Date.now() + 60000)
   let deleted = false
   const db = {

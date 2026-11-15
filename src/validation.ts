@@ -4,16 +4,19 @@ const text = (max = 200) => z.string().trim().min(1).max(max)
 const optionalText = (max = 200) => z.string().trim().max(max).nullable().optional()
 export const id = text(128)
 export const credentials = z.object({
-  email: z.string().trim().email().max(254).transform(v => v.toLowerCase()),
-  password: z.string().min(10).max(128),
+  phone: z.string().trim().regex(/^[+\d\s()-]{7,30}$/, 'شماره تلفن نامعتبر است'),
+  password: z.string().min(8).max(128),
 }).strict()
 export const registration = credentials.extend({ name: text(100) }).strict()
-export const profile = z.object({ name: text(100).optional(), shopName: optionalText(150), phone: optionalText(30), address: optionalText(2000) }).strict().refine(v => Object.keys(v).length > 0)
+export const profile = z.object({ name: text(100).optional(), shopName: optionalText(150), phone: text(30).optional(), address: optionalText(2000) }).strict().refine(v => Object.keys(v).length > 0)
+const imageUrl = (max = 2000) => z.string().trim().max(max).refine(v => /^\/(?!\/)/.test(v) || /^https?:\/\//i.test(v), 'نشانی تصویر نامعتبر است')
 export const listing = z.object({
   name: text(200), sku: text(100), description: z.string().trim().max(10000),
   price: z.number().int().positive().max(9_999_999_999), stock: z.number().int().min(0).max(1_000_000),
   brand: text(100), categoryId: id,
-  image: z.string().trim().max(2000).refine(v => /^\/(?!\/)/.test(v) || /^https?:\/\//i.test(v), 'نشانی تصویر نامعتبر است'),
+  image: imageUrl(),
+  // Additional gallery images (the cover is `image` itself); at most 9 so the product keeps a cap of 10 images.
+  images: z.array(imageUrl()).max(9).default([]).refine(v => new Set(v).size === v.length, 'تصویر تکراری مجاز نیست'),
   condition: z.enum(['NEW', 'REFURBISHED', 'USED']).default('NEW'), variantIds: z.array(id).max(200).default([]),
 }).strict()
 export const listingPatch = listing.partial().refine(v => Object.keys(v).length > 0)

@@ -32,11 +32,11 @@ async function main() {
   if (password) {
     const passwordHash = await hashPassword(password)
     for (const account of [
-      { email: 'customer@pluck.local', name: 'مشتری نمونه', role: 'CUSTOMER' as const },
-      { email: 'vendor@pluck.local', name: 'فروشنده نمونه', role: 'VENDOR' as const, shopName: 'قطعات یدکی نمونه' },
-      { email: 'admin@pluck.local', name: 'مدیر نمونه', role: 'ADMIN' as const },
+      { phone: '09120000001', name: 'مشتری نمونه', role: 'CUSTOMER' as const },
+      { phone: '09120000002', name: 'فروشنده نمونه', role: 'VENDOR' as const, shopName: 'قطعات یدکی نمونه' },
+      { phone: '09120000003', name: 'مدیر نمونه', role: 'ADMIN' as const },
     ]) {
-      const existing = await prisma.user.findUnique({ where: { email: account.email } })
+      const existing = await prisma.user.findUnique({ where: { phone: account.phone } })
       // Never overwrite existing credentials, roles or approval decisions.
       const user = existing ?? await prisma.user.create({ data: { ...account, passwordHash, status: 'ACTIVE' } })
       if (user.role === 'VENDOR' && user.status === 'ACTIVE') vendorId = user.id
