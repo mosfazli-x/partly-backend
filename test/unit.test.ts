@@ -67,6 +67,21 @@ test('pagination is bounded and prices are not scaled from toman', () => {
   assert.deepEqual(jsonValue({ price: new Prisma.Decimal(850000), items: [new Prisma.Decimal('12.5')], at: new Date('2026-01-01') }), { price: 850000, items: [12.5], at: '2026-01-01T00:00:00.000Z' })
 })
 
+test('vehicle product query validates IDs and coerces bounded Gregorian years', () => {
+  const parsed = v.query.parse({ makeId: ' make-1 ', modelId: ' model-1 ', year: '2008', vehicleType: 'CAR' })
+  assert.equal(parsed.makeId, 'make-1')
+  assert.equal(parsed.modelId, 'model-1')
+  assert.equal(parsed.year, 2008)
+  for (const year of ['1886', '2100', 2019]) assert.equal(v.query.safeParse({ year }).success, true)
+  for (const year of ['', ' ', 'unknown', '1885', '2101', '2008.5', '2008–2019', null, ['2008', '2009']]) {
+    assert.equal(v.query.safeParse({ year }).success, false, String(year))
+  }
+  for (const key of ['makeId', 'modelId']) {
+    for (const value of ['', ' ', null, 123, ['one', 'two']]) assert.equal(v.query.safeParse({ [key]: value }).success, false)
+  }
+  assert.equal(v.query.parse({}).year, undefined)
+})
+
 test('fulfillment transitions are forward-only, cancellation terminal, mixed vendors aggregated', () => {
   assert.equal(canTransition('PENDING', 'PROCESSING'), true)
   assert.equal(canTransition('PENDING', 'SHIPPED'), false)

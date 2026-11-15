@@ -97,6 +97,54 @@ test('PostgreSQL integration: migrations, seed, auth, moderation, isolation and 
     await request('PATCH', '/admin/categories/' + child.id, admin.token, { name: 'لنت خودرو' })
   })
 
+  await t.test('vehicle listing filters cannot combine different fitments or infer trim years from model production', async () => {
+    const car = await db.vehicleMake.create({ data: { name: 'Filter car', slug: 'filter-car', type: 'CAR' } })
+    const truck = await db.vehicleMake.create({ data: { name: 'Filter truck', slug: 'filter-truck', type: 'TRUCK' } })
+    const carModel = await db.vehicleModel.create({ data: { name: 'Car model', slug: 'car', makeId: car.id, yearFrom: 2000, yearTo: 2025 } })
+    const truckModel = await db.vehicleModel.create({ data: { name: 'Truck model', slug: 'truck', makeId: truck.id } })
+    const old = await db.vehicleVariant.create({ data: { name: 'Old', slug: 'old', modelId: carModel.id, years: '2000–2005' } })
+    const current = await db.vehicleVariant.create({ data: { name: 'Current', slug: 'current', modelId: carModel.id, years: '2008–2019' } })
+    const unknown = await db.vehicleVariant.create({ data: { name: 'Unknown', slug: 'unknown', modelId: carModel.id } })
+    const other = await db.vehicleVariant.create({ data: { name: 'Truck', slug: 'truck', modelId: truckModel.id, years: '2010' } })
+    const ids: string[] = []
+    const add = async (sku: string, variantIds: string[], price: number, status: 'ACTIVE' | 'PENDING' = 'ACTIVE', vendorId?: string) => {
+      const row = await db.product.create({ data: {
+        name: sku, sku, slug: sku, description: '', brand: 'Filter', categoryId: category.id,
+        price, stock: 1, image: '/test.svg', tags: [], status, vendorId,
+        fitments: { create: variantIds.map(variantId => ({ variantId })) },
+      } })
+      ids.push(row.id)
+      return row
+    }
+    try {
+      const match = await add('FILTER-MATCH', [current.id], 20)
+      const single = await add('FILTER-SINGLE', [other.id], 10)
+      await add('FILTER-SPLIT', [old.id, other.id], 5)
+      await add('FILTER-UNKNOWN', [unknown.id], 1)
+      await add('FILTER-PENDING', [current.id], 1, 'PENDING')
+      await add('FILTER-INACTIVE-VENDOR', [current.id], 1, 'ACTIVE', stranger.user.id)
+      const list = (filters: string) => request('GET', `/products?q=FILTER-&${filters}`)
+      const scope = `makeId=${car.id}&modelId=${carModel.id}&vehicleType=CAR`
+      assert.equal((await list(scope)).total, 3)
+      assert.deepEqual((await list(`${scope}&year=2010`)).products.map((p: any) => p.id), [match.id])
+      for (const year of [2008, 2019]) assert.equal((await list(`${scope}&year=${year}`)).total, 1)
+      assert.equal((await list(`${scope}&year=2020`)).total, 0)
+      assert.equal((await list(`makeId=${car.id}&modelId=${truckModel.id}`)).total, 0)
+      assert.equal((await list(`modelId=${carModel.id}&vehicleType=TRUCK`)).total, 0)
+      assert.equal((await list(`makeId=${car.id}&vehicleType=TRUCK`)).total, 0)
+      assert.deepEqual((await list(`modelId=${truckModel.id}&year=2010`)).products.map((p: any) => p.id).sort(), [single.id, ids[2]].sort())
+      const paged = await list('year=2010&sort=price-asc&page=2&limit=1')
+      assert.equal(paged.total, 3)
+      assert.equal(paged.pages, 3)
+      assert.equal(paged.products[0].id, single.id)
+      assert.equal((await request('GET', `/catalog/${old.id}?year=2010`)).products.length, 0)
+      assert.equal((await request('GET', `/catalog/${other.id}?makeId=${car.id}`)).products.length, 0)
+    } finally {
+      await db.product.deleteMany({ where: { id: { in: ids } } })
+      await db.vehicleMake.deleteMany({ where: { id: { in: [car.id, truck.id] } } })
+    }
+  })
+
   const shipping = { name: 'خریدار', phone: '09123456789', address: 'تهران، خیابان نمونه', postalCode: '1234567890' }
   let order: any
   await t.test('checkout uses server prices, snapshots and all-or-nothing stock changes', async () => {

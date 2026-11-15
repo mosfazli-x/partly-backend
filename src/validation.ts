@@ -30,5 +30,7 @@ export const query = z.object({
   page: z.coerce.number().int().min(1).max(100000).default(1), limit: z.coerce.number().int().min(1).max(100).default(20),
   condition: z.enum(['NEW', 'REFURBISHED', 'USED']).optional(),
   vehicleType: z.enum(['CAR', 'MOTORCYCLE', 'TRUCK']).optional(),
+  makeId: id.optional(), modelId: id.optional(),
+  year: z.coerce.number().int().min(1886).max(2100).optional(),
   min: z.coerce.number().min(0).max(9_999_999_999).optional(), max: z.coerce.number().min(0).max(9_999_999_999).optional(),
 }).refine(v => v.min === undefined || v.max === undefined || v.min <= v.max)

@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { fail, hashPassword, verifyPassword, hashToken, newToken } from './security.js'
 import * as v from './validation.js'
+import { registerProductImageRoute } from './storage.js'
 import { publicProductWhere, userSelect, productInclude, orderInclude, jsonValue, atomic, createOrder, changeOrderStatus, vendorOrder } from './marketplace.js'
 
 declare module 'fastify' { interface FastifyRequest { user: User | null; sessionHash: string | null } }
@@ -26,6 +27,7 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
     if (r.user!.role !== 'VENDOR' || r.user!.status !== 'ACTIVE') fail(403, 'دسترسی فقط برای فروشنده تأییدشده مجاز است')
   }
   const admin = async (r: FastifyRequest) => { await auth(r); if (r.user!.role !== 'ADMIN' || r.user!.status !== 'ACTIVE') fail(403, 'دسترسی مدیر الزامی است') }
+  await registerProductImageRoute(app, admin)
   const authorized = { preHandler: auth }
   const vendorOnly = { preHandler: vendor }
   const adminOnly = { preHandler: admin }
@@ -75,7 +77,6 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
     if (input.shopName !== undefined && r.user!.role !== 'VENDOR') fail(403, 'نام فروشگاه فقط برای فروشنده قابل تنظیم است')
     return db.user.update({ where: { id: r.user!.id }, data: input, select: userSelect })
   })
-
   app.get('/api/vehicle-types', async r => {
     const { type } = z.object({ type: z.enum(['CAR', 'MOTORCYCLE', 'TRUCK']).optional() }).parse(r.query)
     return db.vehicleMake.findMany({ where: type ? { type } : undefined, select: { id: true, name: true, slug: true, type: true, logo: true }, orderBy: { name: 'asc' } })
@@ -89,16 +90,48 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
     const make = await db.vehicleMake.findUnique({ where: { slug: makeSlug }, include: { models: { orderBy: { name: 'asc' }, include: { variants: { orderBy: { name: 'asc' } } } } } })
     return make ?? fail(404, 'سازنده خودرو پیدا نشد')
   })
+  // Brand pages need model counts for makes that may not be in the chosen set yet.
+  app.get('/api/vehicle-makes/summary', async r => {
+    const { type } = z.object({ type: z.enum(['CAR', 'MOTORCYCLE', 'TRUCK']).default('CAR') }).parse(r.query)
+    return db.vehicleMake.findMany({
+      where: { type }, orderBy: { name: 'asc' },
+      select: { id: true, name: true, slug: true, faName: true, enName: true, logo: true, _count: { select: { models: true } } },
+    })
+  })
   app.get('/api/categories', async () => db.category.findMany({ where: { parentId: null }, include: { children: true }, orderBy: { sortOrder: 'asc' } }))
-  const productFilter = (input: z.infer<typeof v.query>): Prisma.ProductWhereInput => ({ AND: [publicProductWhere,
-    ...(input.q ? [{ OR: ['name', 'sku', 'brand'].map(field => ({ [field]: { contains: input.q, mode: 'insensitive' } })) }] : []),
-    ...(input.category ? [{ category: { OR: [{ slug: input.category }, { id: input.category }] } }] : []),
-    ...(input.condition ? [{ condition: input.condition }] : []),
-    ...(input.min !== undefined || input.max !== undefined ? [{ price: { gte: input.min, lte: input.max } }] : []),
-  ] })
+  const productFilter = async (input: z.infer<typeof v.query>, variantId?: string): Promise<Prisma.ProductWhereInput> => {
+    let variant: Prisma.VehicleVariantWhereInput = {
+      ...(variantId ? { id: variantId } : {}),
+      ...(input.modelId ? { modelId: input.modelId } : {}),
+      ...(input.makeId || input.vehicleType ? { model: {
+        ...(input.makeId ? { makeId: input.makeId } : {}),
+        ...(input.vehicleType ? { make: { type: input.vehicleType } } : {}),
+      } } : {}),
+    }
+    if (input.year !== undefined) {
+      // Only explicit trim-level Gregorian years establish fitment; model production dates do not.
+      const candidates = await db.vehicleVariant.findMany({ where: variant, select: { id: true, years: true } })
+      const year = input.year
+      const ids = candidates.filter(({ years }) => {
+        const range = years?.trim().match(/^(\d{4})(?:\s*[-–—]\s*(\d{4}))?$/)
+        if (!range) return false
+        const from = Number(range[1]), to = Number(range[2] ?? range[1])
+        return from >= 1886 && to <= 2100 && from <= to && from <= year && year <= to
+      }).map(({ id }) => id)
+      // Keep even an empty IN list: unknown years must never broaden the results.
+      variant = { ...variant, id: { in: ids } }
+    }
+    return { AND: [publicProductWhere,
+      ...(input.q ? [{ OR: ['name', 'sku', 'brand'].map(field => ({ [field]: { contains: input.q, mode: 'insensitive' } })) }] : []),
+      ...(input.category ? [{ category: { OR: [{ slug: input.category }, { id: input.category }] } }] : []),
+      ...(input.condition ? [{ condition: input.condition }] : []),
+      ...(input.min !== undefined || input.max !== undefined ? [{ price: { gte: input.min, lte: input.max } }] : []),
+      ...(Object.keys(variant).length ? [{ fitments: { some: { variant } } }] : []),
+    ] }
+  }
   app.get('/api/products', async r => {
     const input = v.query.parse(r.query)
-    const where = productFilter(input)
+    const where = await productFilter(input)
     const orderBy: Prisma.ProductOrderByWithRelationInput[] = input.sort === 'newest' ? [{ createdAt: 'desc' }, { id: 'asc' }] : [{ price: input.sort === 'price-asc' ? 'asc' : 'desc' }, { id: 'asc' }]
     const [products, total] = await db.$transaction([db.product.findMany({ where, include: productInclude, orderBy, take: input.limit, skip: (input.page - 1) * input.limit }), db.product.count({ where })])
     return send({ products, total, page: input.page, pages: Math.ceil(total / input.limit) })
@@ -113,7 +146,7 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
     const input = v.query.parse(r.query)
     const vehicle = await db.vehicleVariant.findUnique({ where: { id: variantId }, include: { model: { include: { make: true } } } })
     if (!vehicle) return fail(404, 'مدل خودرو پیدا نشد')
-    const where: Prisma.ProductWhereInput = { AND: [productFilter(input), { fitments: { some: { variantId } } }] }
+    const where = await productFilter(input, variantId)
     const [products, categories] = await Promise.all([
       db.product.findMany({ where, include: productInclude, orderBy: { createdAt: 'desc' } }),
       db.category.findMany({ where: { products: { some: { AND: [publicProductWhere, { fitments: { some: { variantId } } }] } } }, orderBy: { sortOrder: 'asc' } }),
@@ -124,7 +157,7 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
     const { q, type } = z.object({ q: z.string().trim().max(200).optional(), type: z.string().max(30).optional() }).parse(r.query)
     if (!q) return { products: [], vehicles: [] }
     const [products, vehicles] = await Promise.all([
-      db.product.findMany({ where: productFilter(v.query.parse({ q })), take: 8, include: productInclude }),
+      db.product.findMany({ where: await productFilter(v.query.parse({ q })), take: 8, include: productInclude }),
       type === 'products' ? [] : db.vehicleVariant.findMany({ where: { OR: [{ name: { contains: q, mode: 'insensitive' } }, { model: { name: { contains: q, mode: 'insensitive' } } }] }, take: 8, include: { model: { include: { make: true } } } }),
     ])
     return send({ products, vehicles })
@@ -200,6 +233,16 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
     })
   })
   app.get('/api/admin/products', adminOnly, async () => send(await db.product.findMany({ include: productInclude, orderBy: { createdAt: 'desc' } })))
+  // Store-owned catalog entries have no vendor, so they bypass vendor moderation.
+  app.post('/api/admin/products', adminOnly, async (r, reply) => {
+    const input = v.listing.parse(r.body)
+    const result = await atomic(db, async tx => {
+      await validateRelations(tx, input)
+      const { variantIds, ...data } = input
+      return tx.product.create({ data: { ...data, slug: `product-${randomUUID()}`, tags: [], vendorId: null, status: 'ACTIVE', fitments: { create: variantIds.map(variantId => ({ variantId })) } }, include: productInclude })
+    })
+    reply.code(201); return send(result)
+  })
   app.patch('/api/admin/products/:id', adminOnly, async r => {
     const { status } = z.object({ status: z.enum(['ACTIVE', 'PENDING', 'REJECTED']) }).strict().parse(r.body)
     return send(await atomic(db, async tx => {
