@@ -1,6 +1,6 @@
 import 'dotenv/config'
 import { randomInt } from 'node:crypto'
-import { PrismaClient } from '@prisma/client'
+import { PrismaClient, type ProductCondition, type ProductStatus } from '@prisma/client'
 
 const prisma = new PrismaClient()
 
@@ -371,7 +371,7 @@ async function main() {
       select: { id: true, code: true },
     })
     if (!category) throw new Error(`category not found: ${p.categorySlug}`)
-    const sku = await skuFor(category.code)
+    const sku = await skuFor(category.code ?? 'PRT')
     const fitmentIds = p.vehicles ? await Promise.all(p.vehicles.map(([m, mo, v]) => variantId(m, mo, v))) : []
     const packagePrice = p.qtyPerPackage ? Math.round(p.price * p.qtyPerPackage) : p.price
     const existing = await prisma.product.findUnique({ where: { slug: p.slug }, select: { id: true, sku: true } })
@@ -387,8 +387,8 @@ async function main() {
       packagePrice,
       image: p.image,
       description: p.description,
-      status: 'ACTIVE',
-      condition: 'NEW',
+      status: 'ACTIVE' as ProductStatus,
+      condition: 'NEW' as ProductCondition,
       tags: [],
       categoryId: category.id,
     }
