@@ -1,11 +1,12 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { Prisma, type PrismaClient, type User } from '@prisma/client'
-import { randomUUID } from 'node:crypto'
+import { randomInt, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { fail, hashPassword, verifyPassword, hashToken, newToken } from './security.js'
 import * as v from './validation.js'
 import { registerProductImageRoute } from './storage.js'
 import { publicProductWhere, userSelect, productInclude, orderInclude, jsonValue, atomic, createOrder, changeOrderStatus, vendorOrder } from './marketplace.js'
+import { buildCategoryTree, descendantIds, isCategoryCode, categoryCodeLevel, categoryCodeParent, nextCategoryCode, MAX_CATEGORY_DEPTH, type CategoryRow } from './categories.js'
 
 declare module 'fastify' { interface FastifyRequest { user: User | null; sessionHash: string | null } }
 
@@ -77,8 +78,12 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
     if (input.shopName !== undefined && r.user!.role !== 'VENDOR') fail(403, 'نام فروشگاه فقط برای فروشنده قابل تنظیم است')
     return db.user.update({ where: { id: r.user!.id }, data: input, select: userSelect })
   })
-  app.get('/api/vehicle-types', async r => {
-    const { type } = z.object({ type: z.enum(['CAR', 'MOTORCYCLE', 'TRUCK']).optional() }).parse(r.query)
+  // Brand suggestions for the product form; custom brands are still accepted on save.
+  app.get('/api/brands', async () => {
+    const rows = await db.product.findMany({ select: { brand: true }, distinct: ['brand'], orderBy: { brand: 'asc' } })
+    return rows.map(row => row.brand)
+  })
+  app.get('/api/vehicle-types', async r => {    const { type } = z.object({ type: z.enum(['CAR', 'MOTORCYCLE', 'TRUCK']).optional() }).parse(r.query)
     return db.vehicleMake.findMany({ where: type ? { type } : undefined, select: { id: true, name: true, slug: true, type: true, logo: true }, orderBy: { name: 'asc' } })
   })
   app.get('/api/vehicles', async r => {
@@ -98,7 +103,25 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
       select: { id: true, name: true, slug: true, faName: true, enName: true, logo: true, _count: { select: { models: true } } },
     })
   })
-  app.get('/api/categories', async () => db.category.findMany({ where: { parentId: null }, include: { children: true }, orderBy: { sortOrder: 'asc' } }))
+  const categoryTree = async (publicOnly: boolean) => {
+    const rows = await db.category.findMany({
+      orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+      include: { _count: { select: { products: publicOnly ? { where: publicProductWhere } : true } } },
+    })
+    return buildCategoryTree(rows.map(row => ({
+      id: row.id, parentId: row.parentId, code: row.code, name: row.name, slug: row.slug,
+      description: row.description, icon: row.icon, sortOrder: row.sortOrder,
+      directProductCount: row._count.products,
+    })))
+  }
+  app.get('/api/categories', async () => categoryTree(true))
+  const categoryScope = async (value: string): Promise<Prisma.ProductWhereInput> => {
+    // Selecting a branch must include every nested sub-branch, not only the exact node.
+    const rows = await db.category.findMany({ select: { id: true, parentId: true, slug: true, code: true } })
+    const match = rows.find(row => row.slug === value || row.id === value || row.code === value)
+    if (!match) return { category: { OR: [{ slug: value }, { id: value }] } }
+    return { categoryId: { in: descendantIds(rows, match.id) } }
+  }
   const productFilter = async (input: z.infer<typeof v.query>, variantId?: string): Promise<Prisma.ProductWhereInput> => {
     let variant: Prisma.VehicleVariantWhereInput = {
       ...(variantId ? { id: variantId } : {}),
@@ -123,18 +146,55 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
     }
     return { AND: [publicProductWhere,
       ...(input.q ? [{ OR: ['name', 'sku', 'brand'].map(field => ({ [field]: { contains: input.q, mode: 'insensitive' } })) }] : []),
-      ...(input.category ? [{ category: { OR: [{ slug: input.category }, { id: input.category }] } }] : []),
+      ...(input.category ? [await categoryScope(input.category)] : []),
       ...(input.condition ? [{ condition: input.condition }] : []),
+      ...(input.deals ? [{ compareAt: { gt: db.product.fields.price } }] : []),
       ...(input.min !== undefined || input.max !== undefined ? [{ price: { gte: input.min, lte: input.max } }] : []),
       ...(Object.keys(variant).length ? [{ fitments: { some: { variant } } }] : []),
     ] }
   }
   app.get('/api/products', async r => {
     const input = v.query.parse(r.query)
-    const where = await productFilter(input)
-    const orderBy: Prisma.ProductOrderByWithRelationInput[] = input.sort === 'newest' ? [{ createdAt: 'desc' }, { id: 'asc' }] : [{ price: input.sort === 'price-asc' ? 'asc' : 'desc' }, { id: 'asc' }]
+    const where = await productFilter(input, input.variantId)
+    if (input.sort === 'best-selling') {
+      const rankedIds = await bestSellingIds(where)
+      const total = rankedIds.length
+      const pageIds = rankedIds.slice((input.page - 1) * input.limit, input.page * input.limit)
+      const found = await db.product.findMany({ where: { id: { in: pageIds } }, include: productInclude })
+      const products = pageIds.map(id => found.find(product => product.id === id)).filter(Boolean)
+      return send({ products, total, page: input.page, pages: Math.ceil(total / input.limit) })
+    }
+    const orderBy: Prisma.ProductOrderByWithRelationInput[] = input.sort === 'newest'
+      ? [{ createdAt: 'desc' }, { id: 'asc' }]
+      : input.sort === 'discount'
+        ? [{ compareAt: { sort: 'desc', nulls: 'last' } }, { id: 'asc' }]
+        : [{ price: input.sort === 'price-asc' ? 'asc' : 'desc' }, { id: 'asc' }]
     const [products, total] = await db.$transaction([db.product.findMany({ where, include: productInclude, orderBy, take: input.limit, skip: (input.page - 1) * input.limit }), db.product.count({ where })])
     return send({ products, total, page: input.page, pages: Math.ceil(total / input.limit) })
+  })
+  // Homepage merchandising: deals, best sellers, newest, top brands and categories in one request.
+  app.get('/api/home', async () => {
+    const rankedIds = await bestSellingIds(publicProductWhere)
+    const [deals, newest, bestPool, brandRows, categories] = await Promise.all([
+      db.product.findMany({ where: { AND: [publicProductWhere, { compareAt: { gt: db.product.fields.price } }] }, include: productInclude, orderBy: { createdAt: 'desc' }, take: 8 }),
+      db.product.findMany({ where: publicProductWhere, include: productInclude, orderBy: { createdAt: 'desc' }, take: 8 }),
+      db.product.findMany({ where: { AND: [publicProductWhere, { id: { in: rankedIds.slice(0, 24) } }] }, include: productInclude }),
+      db.product.groupBy({ by: ['brand'], where: publicProductWhere, _count: { brand: true }, orderBy: { _count: { brand: 'desc' } }, take: 12 }),
+      categoryTree(true),
+    ])
+    const bestSellers = rankedIds.slice(0, 8).map(id => bestPool.find(product => product.id === id)).filter(Boolean)
+    return send({ deals, bestSellers, newest, brands: brandRows.map(row => ({ name: row.brand, count: row._count.brand })), categories: categories.filter(node => (node.productCount ?? 0) > 0).slice(0, 12) })
+  })
+  app.get('/api/products/:slug/related', async r => {
+    const { slug } = z.object({ slug: v.id }).parse(r.params)
+    const product = await db.product.findFirst({ where: { AND: [publicProductWhere, { slug }] }, select: { id: true, categoryId: true, fitments: { select: { variantId: true }, take: 1 } } })
+    if (!product) return fail(404, 'کالا پیدا نشد')
+    const variantId = product.fitments[0]?.variantId
+    const [related, sameVehicle] = await Promise.all([
+      db.product.findMany({ where: { AND: [publicProductWhere, { categoryId: product.categoryId, id: { not: product.id } }] }, include: productInclude, orderBy: { createdAt: 'desc' }, take: 8 }),
+      variantId ? db.product.findMany({ where: { AND: [publicProductWhere, { id: { not: product.id }, fitments: { some: { variantId } } }] }, include: productInclude, orderBy: { createdAt: 'desc' }, take: 8 }) : [],
+    ])
+    return send({ related, sameVehicle })
   })
   app.get('/api/products/:slug', async r => {
     const { slug } = z.object({ slug: v.id }).parse(r.params)
@@ -183,12 +243,40 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
     if (input.categoryId && !await tx.category.findUnique({ where: { id: input.categoryId } })) fail(400, 'دسته‌بندی معتبر نیست')
     if (input.variantIds && (new Set(input.variantIds).size !== input.variantIds.length || await tx.vehicleVariant.count({ where: { id: { in: input.variantIds } } }) !== input.variantIds.length)) fail(400, 'مدل‌های خودرو معتبر نیستند')
   }
+  // Product codes are category code + a random three-digit suffix chosen from unused values.
+  const generateSku = async (tx: Prisma.TransactionClient, categoryId: string) => {
+    const category = await tx.category.findUnique({ where: { id: categoryId }, select: { code: true, slug: true } })
+    if (!category) return fail(400, 'دسته‌بندی معتبر نیست')
+    const prefix = category.code ?? (category.slug.replace(/[^a-zA-Z0-9]+/g, '').toUpperCase().slice(0, 8) || 'PRT')
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const sku = `${prefix}-${randomInt(100, 1000)}`
+      if (!await tx.product.findUnique({ where: { sku }, select: { id: true } })) return sku
+    }
+    return fail(409, 'تولید کد کالا ناموفق بود؛ دوباره تلاش کنید')
+  }
+  // A discount is only meaningful when the original price is above the sale price.
+  const assertDiscount = (price: number, compareAt?: number | null) => {
+    if (compareAt != null && compareAt <= price) fail(400, 'قیمت قبل از تخفیف باید بیشتر از قیمت فروش باشد')
+  }
+  // Ranks visible products by the quantity actually ordered, then keeps the public filter.
+  const bestSellingIds = async (where: Prisma.ProductWhereInput) => {
+    const ranked = await db.orderItem.groupBy({
+      by: ['productId'], where: { status: { not: 'CANCELLED' } }, _sum: { quantity: true },
+      orderBy: { _sum: { quantity: 'desc' } },
+    })
+    const ids = ranked.map(row => row.productId)
+    if (!ids.length) return []
+    const visible = await db.product.findMany({ where: { AND: [where, { id: { in: ids } }] }, select: { id: true } })
+    const visibleIds = new Set(visible.map(row => row.id))
+    return ids.filter(id => visibleIds.has(id))
+  }
   app.post('/api/vendor/products', vendorOnly, async (r, reply) => {
     const input = v.listing.parse(r.body)
+    assertDiscount(input.price, input.compareAt)
     const result = await atomic(db, async tx => {
       await validateRelations(tx, input)
       const { variantIds, images, ...data } = input
-      return tx.product.create({ data: { ...data, slug: `product-${randomUUID()}`, tags: [], vendorId: r.user!.id, status: 'PENDING', fitments: { create: variantIds.map(variantId => ({ variantId })) }, images: { create: galleryOf(data.image, images).map((url, position) => ({ url, position })) } }, include: productInclude })
+      return tx.product.create({ data: { ...data, sku: await generateSku(tx, input.categoryId), slug: `product-${randomUUID()}`, tags: [], vendorId: r.user!.id, status: 'PENDING', fitments: { create: variantIds.map(variantId => ({ variantId })) }, images: { create: galleryOf(data.image, images).map((url, position) => ({ url, position })) } }, include: productInclude })
     })
     reply.code(201); return send(result)
   })
@@ -197,7 +285,13 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
     return send(await atomic(db, async tx => {
       const product = await tx.product.findFirst({ where: { id: productId, vendorId: r.user!.id } })
       if (!product) return fail(404, 'کالا پیدا نشد')
+      if (input.price !== undefined || input.compareAt !== undefined) {
+        const nextPrice = input.price ?? Number(product.price)
+        const nextCompareAt = input.compareAt !== undefined ? input.compareAt : (product.compareAt ? Number(product.compareAt) : null)
+        assertDiscount(nextPrice, nextCompareAt)
+      }
       await validateRelations(tx, input)
+      // Codes are generated once and stay stable across edits.
       const { variantIds, images, image, ...data } = input
       const stockOnly = Object.keys(input).every(k => k === 'stock')
       const updates: Prisma.ProductUpdateInput = { ...data, ...(stockOnly ? {} : { status: 'PENDING' }), ...(variantIds ? { fitments: { create: variantIds.map(variantId => ({ variantId })) } } : {}) }
@@ -244,10 +338,11 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
   // Store-owned catalog entries have no vendor, so they bypass vendor moderation.
   app.post('/api/admin/products', adminOnly, async (r, reply) => {
     const input = v.listing.parse(r.body)
+    assertDiscount(input.price, input.compareAt)
     const result = await atomic(db, async tx => {
       await validateRelations(tx, input)
       const { variantIds, images, ...data } = input
-      return tx.product.create({ data: { ...data, slug: `product-${randomUUID()}`, tags: [], vendorId: null, status: 'ACTIVE', fitments: { create: variantIds.map(variantId => ({ variantId })) }, images: { create: galleryOf(data.image, images).map((url, position) => ({ url, position })) } }, include: productInclude })
+      return tx.product.create({ data: { ...data, sku: await generateSku(tx, input.categoryId), slug: `product-${randomUUID()}`, tags: [], vendorId: null, status: 'ACTIVE', fitments: { create: variantIds.map(variantId => ({ variantId })) }, images: { create: galleryOf(data.image, images).map((url, position) => ({ url, position })) } }, include: productInclude })
     })
     reply.code(201); return send(result)
   })
@@ -270,33 +365,131 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
     ])
     return send({ stats: { users, vendors, products, orders, pendingProducts, revenue: revenue.reduce((s, i) => s.add(i.price.mul(i.quantity)), new Prisma.Decimal(0)) }, recentOrders })
   })
-  app.get('/api/admin/categories', adminOnly, async () => db.category.findMany({ include: { children: true }, orderBy: { sortOrder: 'asc' } }))
+  app.get('/api/admin/categories', adminOnly, async () => categoryTree(false))
   app.get('/api/admin/categories/:id', adminOnly, async r => {
     const category = await db.category.findUnique({ where: { id: params(r) }, include: { children: true } })
     return category ?? fail(404, 'دسته‌بندی پیدا نشد')
   })
-  const validParent = async (tx: Prisma.TransactionClient, parentId: string | null | undefined, categoryId?: string) => {
+  type CategoryLite = { id: string; parentId: string | null; code: string | null; sortOrder: number; name: string }
+  const categoryChildren = (rows: CategoryLite[], parentId: string) => rows.filter(row => row.parentId === parentId)
+  const categorySubtreeHeight = (rows: CategoryLite[], id: string): number => {
+    const children = categoryChildren(rows, id)
+    return 1 + (children.length ? Math.max(...children.map(child => categorySubtreeHeight(rows, child.id))) : 0)
+  }
+  // Walks upwards from (and including) the immediate parent, rejecting cycles on the way.
+  const categoryAncestry = async (tx: Prisma.TransactionClient, parentId: string | null, categoryId?: string) => {
     const seen = new Set(categoryId ? [categoryId] : [])
+    const chain: { id: string; parentId: string | null; code: string | null }[] = []
     let current = parentId
     while (current) {
       if (seen.has(current)) return fail(400, 'ساختار دسته‌بندی نباید چرخه داشته باشد')
       seen.add(current)
-      const parent = await tx.category.findUnique({ where: { id: current } })
+      const parent = await tx.category.findUnique({ where: { id: current }, select: { id: true, parentId: true, code: true } })
       if (!parent) return fail(400, 'دسته‌بندی والد پیدا نشد')
+      chain.push(parent)
       current = parent.parentId
     }
+    return chain
+  }
+  // Rebuilds codes for a node and every descendant, preserving the two-digit
+  // suffix chain below the moved node. Codes are temporarily cleared by the caller.
+  const remapCategorySubtree = (rows: CategoryLite[], nodeId: string, nodeCode: string) => {
+    const codes = new Map<string, string>([[nodeId, nodeCode]])
+    const walk = (parentId: string, newParentCode: string) => {
+      const oldParentCode = rows.find(row => row.id === parentId)?.code ?? null
+      const used = new Set<string>()
+      for (const child of categoryChildren(rows, parentId)) {
+        const suffix = child.code && oldParentCode && child.code.startsWith(oldParentCode) ? child.code.slice(oldParentCode.length) : ''
+        const kept = /^(?:0[1-9]|[1-9][0-9])$/.test(suffix) && !used.has(newParentCode + suffix)
+        const code = kept ? newParentCode + suffix : nextCategoryCode(newParentCode, used)
+        if (!code) return fail(400, 'ظرفیت کدهای این شاخه تکمیل شده است')
+        used.add(code)
+        codes.set(child.id, code)
+        walk(child.id, code)
+      }
+    }
+    walk(nodeId, nodeCode)
+    return codes
+  }
+  const prepareCategorySave = async (tx: Prisma.TransactionClient, input: Partial<z.infer<typeof v.category>>, categoryId?: string) => {
+    const rows = (await tx.category.findMany({ select: { id: true, parentId: true, code: true, sortOrder: true, name: true } })) as CategoryLite[]
+    const existing = categoryId ? rows.find(row => row.id === categoryId) : null
+    if (categoryId && !existing) return fail(404, 'دسته‌بندی پیدا نشد')
+    const parentId = input.parentId !== undefined ? input.parentId : existing?.parentId ?? null
+    const chain = await categoryAncestry(tx, parentId, categoryId)
+    const parent = parentId ? rows.find(row => row.id === parentId) : null
+    const depth = chain.length + 1
+    if (depth > MAX_CATEGORY_DEPTH) return fail(400, `عمق دسته‌بندی حداکثر ${MAX_CATEGORY_DEPTH} سطح است`)
+    if (categoryId) {
+      const height = categorySubtreeHeight(rows, categoryId)
+      if (depth + height - 1 > MAX_CATEGORY_DEPTH) return fail(400, `این شاخه با زیرشاخه‌هایش از ${MAX_CATEGORY_DEPTH} سطح بیشتر می‌شود`)
+    }
+    const oldCode = existing?.code ?? null
+    const parentChanged = !!existing && existing.parentId !== parentId
+    let code: string
+    if (!parentId) {
+      const requested = input.code ?? (oldCode && categoryCodeLevel(oldCode) === 1 ? oldCode : null)
+      if (!requested) return fail(400, 'برای دسته‌بندی ریشه کد سه‌رقمی ۱۰۱–۱۹۹ (خودرو) یا ۲۰۱–۲۹۹ (موتورسیکلت) الزامی است')
+      if (!isCategoryCode(requested) || categoryCodeLevel(requested) !== 1) return fail(400, 'کد دسته‌بندی ریشه باید سه‌رقمی و در بازه ۱۰۱ تا ۱۹۹ یا ۲۰۱ تا ۲۹۹ باشد')
+      code = requested
+    } else {
+      if (!isCategoryCode(parent?.code)) return fail(400, 'ابتدا برای دسته مادر یک کد معتبر تعیین کنید')
+      const parentCode = parent!.code!
+      if (input.code) {
+        code = input.code
+        if (categoryCodeParent(code) !== parentCode || categoryCodeLevel(code) !== depth) {
+          return fail(400, `کد زیرشاخه باید «${parentCode}» به‌همراه یک پسوند دو رقمی باشد`)
+        }
+      } else if (!oldCode || parentChanged) {
+        const siblings = categoryChildren(rows, parentId).filter(row => row.id !== categoryId).map(row => row.code)
+        const generated = nextCategoryCode(parentCode, siblings)
+        if (!generated) return fail(409, 'ظرفیت کدهای این شاخه تکمیل شده است')
+        code = generated
+      } else {
+        if (!isCategoryCode(oldCode) || categoryCodeParent(oldCode) !== parentCode) return fail(400, 'کد فعلی این دسته‌بندی با شاخه مادر همخوانی ندارد')
+        code = oldCode
+      }
+    }
+    const remap = categoryId && (code !== oldCode || parentChanged) ? remapCategorySubtree(rows, categoryId, code) : null
+    // Hierarchical codes must stay unique across the whole tree.
+    const affected = new Set(remap ? remap.keys() : categoryId ? [categoryId] : [])
+    const finalCodes = new Set(remap ? remap.values() : [code])
+    for (const row of rows) {
+      if (affected.has(row.id) || !row.code) continue
+      if (finalCodes.has(row.code)) return fail(409, 'این کد دسته‌بندی قبلاً ثبت شده است')
+    }
+    return { parentId, code, remap }
+  }
+  const writeCategoryCodes = async (tx: Prisma.TransactionClient, remap: Map<string, string>) => {
+    // Clear affected codes first so a renumber can swap suffixes without unique conflicts.
+    await tx.category.updateMany({ where: { id: { in: [...remap.keys()] } }, data: { code: null } })
+    for (const [id, code] of remap) await tx.category.update({ where: { id }, data: { code } })
   }
   app.post('/api/admin/categories', adminOnly, async (r, reply) => {
     const input = v.category.parse(r.body)
-    const result = await atomic(db, async tx => { await validParent(tx, input.parentId); return tx.category.create({ data: input }) })
+    const result = await atomic(db, async tx => {
+      const prepared = await prepareCategorySave(tx, input)
+      return tx.category.create({ data: { ...input, parentId: prepared.parentId, code: prepared.code } })
+    })
     reply.code(201); return result
   })
   app.patch('/api/admin/categories/:id', adminOnly, async r => {
     const categoryId = params(r), input = v.category.partial().refine(d => Object.keys(d).length > 0).parse(r.body)
     return atomic(db, async tx => {
-      if (!await tx.category.findUnique({ where: { id: categoryId } })) return fail(404, 'دسته‌بندی پیدا نشد')
-      await validParent(tx, input.parentId, categoryId)
-      return tx.category.update({ where: { id: categoryId }, data: input })
+      const prepared = await prepareCategorySave(tx, input, categoryId)
+      if (prepared.remap) await writeCategoryCodes(tx, prepared.remap)
+      return tx.category.update({ where: { id: categoryId }, data: { ...input, parentId: prepared.parentId, code: prepared.code } })
+    })
+  })
+  app.delete('/api/admin/categories/:id', adminOnly, async r => {
+    const categoryId = params(r)
+    return atomic(db, async tx => {
+      const category = await tx.category.findUnique({ where: { id: categoryId }, include: { _count: { select: { children: true, products: true } } } })
+      if (!category) return fail(404, 'دسته‌بندی پیدا نشد')
+      if (category._count.children) return fail(409, 'ابتدا زیرشاخه‌های این دسته‌بندی را جابه‌جا یا حذف کنید')
+      if (category._count.products) return fail(409, 'این دسته‌بندی کالا دارد و قابل حذف نیست')
+      await tx.category.delete({ where: { id: categoryId } })
+      return { id: categoryId, message: 'دسته‌بندی حذف شد' }
     })
   })
 }

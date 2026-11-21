@@ -31,7 +31,7 @@ test('PostgreSQL integration: migrations, seed, auth, moderation, isolation and 
   t.after(() => app.close())
   const password = `Test-${randomUUID()}`
   const safeKeys = ['address', 'id', 'name', 'phone', 'role', 'shopName', 'status']
-  const request = async (method: 'GET' | 'POST' | 'PATCH', path: string, token?: string, payload?: Record<string, unknown>, status = 200) => {
+  const request = async (method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, token?: string, payload?: Record<string, unknown>, status = 200) => {
     const response = await app.inject({ method, url: `/api${path}`, ...(token ? { headers: { authorization: `Bearer ${token}` } } : {}), ...(payload !== undefined ? { payload } : {}) })
     assert.equal(response.statusCode, status, `${method} ${path}: ${response.body}`)
     return response.json()
@@ -64,17 +64,19 @@ test('PostgreSQL integration: migrations, seed, auth, moderation, isolation and 
     await request('PATCH', '/account', customer.token, { phone: '09123456789', address: 'تهران' })
   })
 
-  const category = await request('POST', '/admin/categories', admin.token, { name: 'ترمز', slug: 'brakes' }, 201)
+  const category = await request('POST', '/admin/categories', admin.token, { name: 'ترمز', slug: 'brakes', code: 300 }, 201)
   const child = await request('POST', '/admin/categories', admin.token, { name: 'لنت', slug: 'pads', parentId: category.id }, 201)
   const make = await db.vehicleMake.create({ data: { name: 'خودروساز', slug: 'test-make', type: 'CAR' } })
   const model = await db.vehicleModel.create({ data: { name: 'مدل', slug: 'test-model', makeId: make.id } })
   const variant = await db.vehicleVariant.create({ data: { name: 'تیپ', slug: 'test-variant', modelId: model.id } })
-  const listing = { name: 'لنت ترمز', sku: 'TEST-1', description: 'توضیحات', price: 850000, stock: 3, brand: 'پارس', categoryId: category.id, image: '/products/brake-pad.svg', condition: 'NEW', variantIds: [variant.id] }
+  const listing = { name: 'لنت ترمز', description: 'توضیحات', price: 850000, stock: 3, brand: 'پارس', categoryId: category.id, image: '/products/brake-pad.svg', condition: 'NEW', packaging: 'CARTON', variantIds: [variant.id] }
   const product = await request('POST', '/vendor/products', vendor.token, listing, 201)
-  const second = await request('POST', '/vendor/products', otherVendor.token, { ...listing, sku: 'TEST-2', price: 100000, stock: 5 }, 201)
+  const second = await request('POST', '/vendor/products', otherVendor.token, { ...listing, price: 100000, stock: 5 }, 201)
 
   await t.test('moderation, public filters, ownership, nested vehicles and catalog compatibility', async () => {
     assert.equal(product.status, 'PENDING')
+    assert.equal(product.packaging, 'CARTON')
+    assert.match(product.sku, /^300-\d{3}$/)
     assert.equal((await request('GET', '/products')).total, 0)
     await request('GET', '/products/' + product.slug, undefined, undefined, 404)
     await request('PATCH', '/vendor/products/' + product.id, otherVendor.token, { stock: 100 }, 404)
@@ -85,15 +87,45 @@ test('PostgreSQL integration: migrations, seed, auth, moderation, isolation and 
     assert.equal(publicProducts.total, 2)
     assert.equal(publicProducts.pages, 2)
     assert.equal(publicProducts.products[0].price, 100000)
-    assert.equal((await request('GET', '/products?q=TEST-1')).total, 1)
+    assert.equal((await request('GET', '/products?q=' + encodeURIComponent(product.sku))).total, 1)
     const detail = await request('GET', '/products/' + product.slug)
     assert.equal(detail.fitments[0].variant.model.make.id, make.id)
     assert.equal(detail.vendor.id, vendor.user.id)
     assert.equal((await request('GET', '/vehicles'))[0].models[0].variants[0].id, variant.id)
     assert.equal((await request('GET', '/catalog/' + variant.id)).products.length, 2)
-    assert.equal((await request('GET', '/search?q=TEST-1')).products.length, 1)
+    assert.equal((await request('GET', '/search?q=' + encodeURIComponent(product.sku))).products.length, 1)
     await request('PATCH', '/admin/categories/' + category.id, admin.token, { parentId: child.id }, 400)
     await request('PATCH', '/admin/categories/' + child.id, admin.token, { name: 'لنت خودرو' })
+  })
+
+  await t.test('category tree exposes inherited classification codes, validates ranges and filters entire branches', async () => {
+    const tree = await request('GET', '/categories')
+    const root = tree.find((item: any) => item.id === category.id)
+    assert.equal(root.code, 300)
+    assert.equal(root.effectiveCode, 300)
+    assert.equal(root.equipmentType, 'CAR')
+    assert.equal(root.children[0].id, child.id)
+    assert.equal(root.children[0].code, null)
+    assert.equal(root.children[0].effectiveCode, 300)
+
+    await request('POST', '/admin/categories', admin.token, { name: 'بدون کد', slug: 'no-code' }, 400)
+    await request('POST', '/admin/categories', admin.token, { name: 'کد کم', slug: 'code-low', code: 99 }, 400)
+    await request('POST', '/admin/categories', admin.token, { name: 'کد زیاد', slug: 'code-high', code: 502 }, 400)
+    await request('POST', '/admin/categories', admin.token, { name: 'کد تکراری', slug: 'code-duplicate', code: 300 }, 409)
+
+    const motoRoot = await request('POST', '/admin/categories', admin.token, { name: 'موتورسیکلت', slug: 'moto-root', code: 450 }, 201)
+    assert.equal(motoRoot.code, 450)
+    await request('POST', '/admin/categories', admin.token, { name: 'ناسازگار', slug: 'moto-mismatch', parentId: motoRoot.id, code: 200 }, 400)
+
+    // Products moved into a sub-branch still surface when the parent branch is selected.
+    await db.product.update({ where: { id: product.id }, data: { categoryId: child.id } })
+    const nested = await request('GET', '/products?category=brakes&limit=100')
+    assert.equal(nested.total, 2)
+    assert.equal(nested.products.find((item: any) => item.id === product.id).categoryId, child.id)
+
+    await request('DELETE', '/admin/categories/' + category.id, admin.token, undefined, 409)
+    await request('DELETE', '/admin/categories/' + motoRoot.id, admin.token)
+    await request('GET', '/categories')
   })
 
   await t.test('vehicle listing filters cannot combine different fitments or infer trim years from model production', async () => {

@@ -12,7 +12,10 @@
     "db:deploy": "prisma migrate deploy",
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev",
-    "db:seed": "tsx prisma/seed.ts"
+    "db:seed": "tsx prisma/seed.ts",
+    "db:import-vehicles": "tsx prisma/import-vehicles.ts",
+    "db:import-motorcycles": "tsx prisma/import-motorcycles.ts",
+    "db:seed-review": "tsx prisma/seed-review-products.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1161.0",

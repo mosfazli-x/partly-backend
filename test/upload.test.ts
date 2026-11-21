@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import Fastify from 'fastify'
 import type { PrismaClient } from '@prisma/client'
+import { GetObjectCommand } from '@aws-sdk/client-s3'
 import type { PutObjectCommand, S3ClientConfig } from '@aws-sdk/client-s3'
 import { buildApp } from '../src/app.js'
 import { hashToken, newToken, HttpError } from '../src/security.js'
@@ -10,6 +11,8 @@ import { createImageStorage, registerProductImageRoute, MAX_PRODUCT_IMAGE_BYTES 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64')
 const jpeg = Buffer.from('ffd8ffe000104a46494600010100000100010000ffd9', 'hex')
 const webp = Buffer.from('UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA', 'base64')
+const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64')
+const mp4 = Buffer.from('00000018667479706D703432000000006D70343269736F6D', 'hex')
 const configuredEnv = (): NodeJS.ProcessEnv => ({
   S3_BUCKET: 'test-bucket', S3_REGION: 'test-region', S3_ACCESS_KEY_ID: 'test-access',
   S3_SECRET_ACCESS_KEY: 'test-secret', S3_PUBLIC_BASE_URL: 'https://images.example.com/catalog/',
@@ -164,4 +167,82 @@ test('provider failures are sanitized and custom endpoint/path style are configu
   assert.doesNotMatch(response.body, /provider|credentials|test-secret|private|stack/)
   assert.equal(f.config?.endpoint, 'https://storage.example.com')
   assert.equal(f.config?.forcePathStyle, false)
+})
+
+function proxyFixture(objects = new Map<string, Buffer>()) {
+  const commands: any[] = []
+  const storage = createImageStorage({ ...configuredEnv(), S3_PUBLIC_BASE_URL: '/api/product-images/' }, () => ({
+    async send(command: any, options: { abortSignal: AbortSignal }) {
+      assert.ok(options.abortSignal instanceof AbortSignal)
+      commands.push(command)
+      if (command instanceof GetObjectCommand) {
+        const body = objects.get(String(command.input.Key))
+        if (!body) {
+          const error = Object.assign(new Error('NoSuchKey'), { name: 'NoSuchKey', $metadata: { httpStatusCode: 404 } })
+          throw error
+        }
+        return { Body: { transformToByteArray: async () => new Uint8Array(body) } }
+      }
+      return {}
+    },
+    destroy() {},
+  }))
+  return { storage, commands }
+}
+
+test('relative public base serves uploaded objects through the API without public bucket access', async t => {
+  const objects = new Map<string, Buffer>()
+  const f = proxyFixture(objects)
+  const app = await uploadApp(f)
+  t.after(() => app.close())
+  const uploaded = await app.inject({ method: 'POST', url, headers: headers(), payload: png })
+  assert.equal(uploaded.statusCode, 201, uploaded.body)
+  const image = uploaded.json().image as string
+  assert.match(image, /^\/api\/product-images\/products\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.png$/)
+  const key = image.slice('/api/product-images/'.length)
+  objects.set(key, png)
+  const read = await app.inject({ method: 'GET', url: image })
+  assert.equal(read.statusCode, 200, read.body)
+  assert.equal(read.headers['content-type'], 'image/png')
+  assert.equal(read.headers['cache-control'], 'public, max-age=31536000, immutable')
+  assert.equal(read.headers['x-content-type-options'], 'nosniff')
+  assert.deepEqual(read.rawPayload, png)
+  assert.ok(f.commands.at(-1) instanceof GetObjectCommand)
+})
+
+test('image reads reject unknown, malformed and traversing keys without provider calls', async t => {
+  const f = proxyFixture(new Map())
+  const app = await uploadApp(f)
+  t.after(() => app.close())
+  const missing = await app.inject({ method: 'GET', url: '/api/product-images/products/00000000-0000-4000-8000-000000000000.png' })
+  assert.equal(missing.statusCode, 404)
+  assert.equal(f.commands.length, 1)
+  for (const url of [
+    '/api/product-images/products/not-a-key.png',
+    '/api/product-images/products/..%2F..%2Fsecret.png',
+    '/api/product-images/products/00000000-0000-4000-8000-000000000000.svg',
+  ]) {
+    const response = await app.inject({ method: 'GET', url })
+    assert.ok([400, 404].includes(response.statusCode), `${url}: ${response.statusCode}`)
+  }
+  assert.equal(f.commands.length, 1)
+})
+
+test('GIF images and MP4 videos upload and are served with their own content types', async t => {
+  const objects = new Map<string, Buffer>()
+  const f = proxyFixture(objects)
+  const app = await uploadApp(f)
+  t.after(() => app.close())
+  for (const [mime, ext, payload] of [['image/gif', 'gif', gif], ['video/mp4', 'mp4', mp4]] as const) {
+    const uploaded = await app.inject({ method: 'POST', url, headers: headers(mime), payload })
+    assert.equal(uploaded.statusCode, 201, uploaded.body)
+    const image = uploaded.json().image as string
+    assert.match(image, new RegExp(`\\.${ext}$`))
+    const key = image.slice('/api/product-images/'.length)
+    objects.set(key, payload)
+    const read = await app.inject({ method: 'GET', url: image })
+    assert.equal(read.statusCode, 200)
+    assert.equal(read.headers['content-type'], mime)
+    assert.deepEqual(read.rawPayload, payload)
+  }
 })

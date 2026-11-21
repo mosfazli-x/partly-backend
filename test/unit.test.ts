@@ -50,13 +50,43 @@ test('checkout rejects duplicates, fractional/negative quantities and client-con
 })
 
 test('listing and profile validation blocks mass assignment and unsafe image URLs', () => {
-  const listing = { name: 'لنت', sku: 'SKU-1', description: '', price: 850000, stock: 1, brand: 'پارس', categoryId: 'cat', image: '/products/brake-pad.svg' }
+  const listing = { name: 'لنت', description: '', price: 850000, stock: 1, brand: 'پارس', categoryId: 'cat', image: '/products/brake-pad.svg' }
   assert.equal(v.listing.safeParse(listing).success, true)
-  for (const changes of [{ price: -1 }, { price: 1.5 }, { stock: -1 }, { vendorId: 'other' }, { status: 'ACTIVE' }, { image: 'javascript:alert(1)' }, { image: '//evil.test/x' }]) {
+  for (const changes of [{ price: -1 }, { price: 1.5 }, { stock: -1 }, { vendorId: 'other' }, { status: 'ACTIVE' }, { sku: 'CLIENT-SKU' }, { image: 'javascript:alert(1)' }, { image: '//evil.test/x' }]) {
     assert.equal(v.listing.safeParse({ ...listing, ...changes }).success, false)
   }
   assert.equal(v.listingPatch.safeParse({}).success, false)
   assert.equal(v.profile.safeParse({ role: 'ADMIN' }).success, false)
+})
+
+test('listing accepts only the known packaging types and stays optional for legacy listings', () => {
+  const listing = { name: 'لنت', description: '', price: 850000, stock: 1, brand: 'پارس', categoryId: 'cat', image: '/products/brake-pad.svg' }
+  assert.equal(v.listing.safeParse(listing).success, true)
+  for (const packaging of v.packagingTypes) assert.equal(v.listing.safeParse({ ...listing, packaging }).success, true)
+  assert.equal(v.listing.safeParse({ ...listing, packaging: null }).success, true)
+  for (const packaging of ['carton', 'PAPER', '', 3]) assert.equal(v.listing.safeParse({ ...listing, packaging }).success, false)
+})
+
+test('product codes are optional at creation and pack pricing fields are validated', () => {
+  const listing = { name: 'کالا', description: '', price: 850000, stock: 1, brand: 'سایپا', categoryId: 'cat', image: '/products/brake-pad.svg' }
+  assert.equal(v.listing.safeParse(listing).success, true)
+  const pack = { packagePrice: 8_500_000, quantityPerPackage: 10, markupPercent: 12.5 }
+  assert.equal(v.listing.safeParse({ ...listing, ...pack }).success, true)
+  assert.equal(v.listing.safeParse({ ...listing, packagePrice: null, quantityPerPackage: null, markupPercent: null }).success, true)
+  for (const changes of [{ quantityPerPackage: 0 }, { quantityPerPackage: 1.5 }, { quantityPerPackage: -2 }, { markupPercent: -1 }, { markupPercent: 1001 }, { packagePrice: 0 }, { packagePrice: -5 }]) {
+    assert.equal(v.listing.safeParse({ ...listing, ...changes }).success, false)
+  }
+})
+
+test('discount prices and deals query are validated', () => {
+  const listing = { name: 'کالا', description: '', price: 850000, stock: 1, brand: 'سایپا', categoryId: 'cat', image: '/products/brake-pad.svg' }
+  assert.equal(v.listing.safeParse({ ...listing, compareAt: 1_000_000 }).success, true)
+  assert.equal(v.listing.safeParse({ ...listing, compareAt: null }).success, true)
+  for (const compareAt of [0, -1, 1.5]) assert.equal(v.listing.safeParse({ ...listing, compareAt }).success, false)
+  assert.equal(v.query.parse({ deals: 'true' }).deals, true)
+  assert.equal(v.query.parse({ deals: 'false' }).deals, false)
+  assert.equal(v.query.parse({}).deals, undefined)
+  for (const sort of ['best-selling', 'discount']) assert.equal(v.query.safeParse({ sort }).success, true)
 })
 
 test('pagination is bounded and prices are not scaled from toman', () => {

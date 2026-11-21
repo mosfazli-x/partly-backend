@@ -157,6 +157,18 @@ enum ProductCondition {
   USED
 }
 
+enum PackagingType {
+  CARTON
+  PACK
+  SHRINK_WRAP
+  BOX
+  BAG
+  BOTTLE
+  CAN
+  BULK
+  OTHER
+}
+
 model VehicleMake {
   id           String        @id @default(cuid())
   name         String
@@ -218,6 +230,9 @@ model VehicleVariant {
 model Category {
   id          String             @id @default(cuid())
   parentId    String?
+  // Hierarchical classification code: 101-199 car equipment, 201-299 motorcycle
+  // equipment, then two digits per nested level (10101, 1010101, ...).
+  code        String?            @unique
   name        String
   slug        String            @unique
   description String?
@@ -238,8 +253,13 @@ model Product {
   description   String
   price         Decimal         @db.Decimal(12, 2)
   compareAt     Decimal?        @db.Decimal(12, 2)
+  // Pack economics: the unit (sale) price stays in `price`; these describe the pack.
+  packagePrice      Decimal?    @db.Decimal(12, 2)
+  quantityPerPackage Int?
+  markupPercent     Decimal?    @db.Decimal(5, 2)
   stock         Int             @default(0)
   condition     ProductCondition @default(NEW)
+  packaging     PackagingType?
   brand         String
   image         String
   tags          String[]

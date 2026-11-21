@@ -11,12 +11,12 @@ import { HttpError } from './security.js'
 export async function buildApp(options: { db?: PrismaClient; logger?: boolean } = {}) {
   const app = Fastify({ logger: options.logger ? { redact: ['req.headers.authorization', 'req.headers.cookie'] } : false, bodyLimit: 65536, requestTimeout: 30000 })
   await app.register(helmet)
-  await app.register(cors, { origin: process.env.CORS_ORIGIN?.split(',').map(v => v.trim()).filter(Boolean) ?? ['http://localhost:3000'], methods: ['GET', 'POST', 'PATCH', 'OPTIONS'] })
+  await app.register(cors, { origin: process.env.CORS_ORIGIN?.split(',').map(v => v.trim()).filter(Boolean) ?? ['http://localhost:3000'], methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'] })
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof ZodError) return reply.code(400).send({ message: 'اطلاعات واردشده معتبر نیست؛ فیلدها و مقادیر را بررسی کنید' })
     if (error instanceof HttpError) return reply.code(error.statusCode).send({ message: error.message })
     if (error instanceof Prisma.PrismaClientKnownRequestError) {
-      if (error.code === 'P2002') return reply.code(409).send({ message: 'شماره تلفن، کد کالا یا شناسه واردشده قبلاً ثبت شده است' })
+      if (error.code === 'P2002') return reply.code(409).send({ message: 'شماره تلفن، کد کالا، کد دسته‌بندی یا شناسه واردشده قبلاً ثبت شده است' })
       if (error.code === 'P2025') return reply.code(404).send({ message: 'اطلاعات موردنظر پیدا نشد' })
       if (error.code === 'P2003') return reply.code(400).send({ message: 'اطلاعات مرتبط معتبر نیست' })
       if (error.code === 'P2034' || error.code === 'P2028') return reply.code(409).send({ message: 'تداخل هم‌زمانی رخ داد؛ دوباره تلاش کنید' })
