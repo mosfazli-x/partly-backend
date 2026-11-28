@@ -3,12 +3,27 @@ import { z } from 'zod'
 const text = (max = 200) => z.string().trim().min(1).max(max)
 const optionalText = (max = 200) => z.string().trim().max(max).nullable().optional()
 export const id = text(128)
+export function normalizePhone(value: string): string {
+  const digits = value
+    .replace(/[۰-۹]/g, digit => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(digit)))
+    .replace(/[٠-٩]/g, digit => String('٠١٢٣٤٥٦٧٨٩'.indexOf(digit)))
+    .replace(/\D/g, '')
+  const candidates = [
+    digits,
+    ...['0', '98', '098', '0098', '980', '0980', '00980']
+      .filter(prefix => digits.startsWith(prefix))
+      .map(prefix => digits.slice(prefix.length)),
+  ]
+  const national = candidates.find(candidate => /^9\d{9}$/.test(candidate))
+  return national ? `0${national}` : ''
+}
+const phone = z.string().trim().regex(/^[+\d\s()-۰-۹٠-٩]{7,30}$/, 'شماره تلفن نامعتبر است').transform(normalizePhone).refine(value => value.length === 11, 'شماره تلفن نامعتبر است')
 export const credentials = z.object({
-  phone: z.string().trim().regex(/^[+\d\s()-]{7,30}$/, 'شماره تلفن نامعتبر است'),
+  phone,
   password: z.string().min(8).max(128),
 }).strict()
 export const registration = credentials.extend({ name: text(100) }).strict()
-export const profile = z.object({ name: text(100).optional(), shopName: optionalText(150), phone: text(30).optional(), address: optionalText(2000) }).strict().refine(v => Object.keys(v).length > 0)
+export const profile = z.object({ name: text(100).optional(), shopName: optionalText(150), phone: phone.optional(), address: optionalText(2000) }).strict().refine(v => Object.keys(v).length > 0)
 export const packagingTypes = ['CARTON', 'PACK', 'SHRINK_WRAP', 'BOX', 'BAG', 'BOTTLE', 'CAN', 'BULK', 'OTHER'] as const
 const imageUrl = (max = 2000) => z.string().trim().max(max).refine(v => /^\/(?!\/)/.test(v) || /^https?:\/\//i.test(v), 'نشانی تصویر نامعتبر است')
 export const listing = z.object({
@@ -30,7 +45,7 @@ export const listing = z.object({
 export const listingPatch = listing.partial().refine(v => Object.keys(v).length > 0)
 export const checkout = z.object({
   items: z.array(z.object({ productId: id, quantity: z.number().int().min(1).max(1000) }).strict()).min(1).max(100),
-  name: text(100), phone: z.string().trim().regex(/^[+\d\s()-]{7,30}$/), address: text(2000),
+  name: text(100), phone, address: text(2000),
   postalCode: z.string().trim().regex(/^\d{10}$/), note: z.string().trim().max(2000).optional(),
 }).strict().refine(v => new Set(v.items.map(i => i.productId)).size === v.items.length, { message: 'کالای تکراری مجاز نیست' })
 export const orderStatus = z.object({ status: z.enum(['PENDING', 'PROCESSING', 'SHIPPED', 'DELIVERED', 'CANCELLED']) }).strict()

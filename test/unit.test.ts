@@ -32,11 +32,21 @@ test('opaque sessions have 256 bits of randomness and only a SHA256 digest is pe
 
 test('registration is customer-only and normalizes phone', () => {
   const base = { name: 'کاربر', phone: ' 0912-345-6789 ', password: 'a-strong-password' }
-  assert.equal(v.registration.parse(base).phone, '0912-345-6789')
+  assert.equal(v.registration.parse(base).phone, '09123456789')
   for (const changes of [{ role: 'ADMIN' }, { role: 'VENDOR' }, { role: 'CUSTOMER' }, { status: 'ACTIVE' }, { password: 'short' }, { shopName: 'فروشگاه' }]) {
     assert.equal(v.registration.safeParse({ ...base, ...changes }).success, false)
   }
   assert.equal(v.registration.safeParse(base).success, true)
+})
+
+test('phone normalization accepts local and international Iranian formats', () => {
+  for (const input of ['09380354358', '+989380354358', '0989380354358', '00989380354358', '989380354358', '9380354358', '+98 938 035 4358', '+9809380354358', '009809380354358', '۰۹۳۸۰۳۵۴۳۵۸']) {
+    assert.equal(v.normalizePhone(input), '09380354358')
+  }
+  assert.equal(v.credentials.parse({ phone: '+98 (938) 035-4358', password: 'a-strong-password' }).phone, '09380354358')
+  for (const input of ['', '123', '0938035435', '093803543580', '08123456789']) {
+    assert.equal(v.credentials.safeParse({ phone: input, password: 'a-strong-password' }).success, false)
+  }
 })
 
 test('checkout rejects duplicates, fractional/negative quantities and client-controlled prices/status', () => {
