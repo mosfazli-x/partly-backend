@@ -43,6 +43,7 @@ export const query = z.object({
   q: z.string().trim().max(200).optional(), category: text(150).optional(),
   sort: z.enum(['price-asc', 'price-desc', 'newest', 'best-selling', 'discount']).default('newest'),
   deals: z.union([z.boolean(), z.enum(['true', 'false'])]).transform(value => value === true || value === 'true').optional(),
+  available: z.union([z.boolean(), z.enum(['true', 'false'])]).transform(value => value === true || value === 'true').optional(),
   page: z.coerce.number().int().min(1).max(100000).default(1), limit: z.coerce.number().int().min(1).max(100).default(20),
   condition: z.enum(['NEW', 'REFURBISHED', 'USED']).optional(),
   vehicleType: z.enum(['CAR', 'MOTORCYCLE', 'TRUCK']).optional(),

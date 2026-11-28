@@ -149,6 +149,7 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
       ...(input.category ? [await categoryScope(input.category)] : []),
       ...(input.condition ? [{ condition: input.condition }] : []),
       ...(input.deals ? [{ compareAt: { gt: db.product.fields.price } }] : []),
+      ...(input.available ? [{ stock: { gt: 0 } }] : []),
       ...(input.min !== undefined || input.max !== undefined ? [{ price: { gte: input.min, lte: input.max } }] : []),
       ...(Object.keys(variant).length ? [{ fitments: { some: { variant } } }] : []),
     ] }
