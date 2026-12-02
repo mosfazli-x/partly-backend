@@ -24,6 +24,15 @@ export const credentials = z.object({
 }).strict()
 export const registration = credentials.extend({ name: text(100) }).strict()
 export const profile = z.object({ name: text(100).optional(), shopName: optionalText(150), phone: phone.optional(), address: optionalText(2000) }).strict().refine(v => Object.keys(v).length > 0)
+// Administrators may correct the details a user registered, and may change status
+// in the same request. Role changes stay outside this endpoint on purpose.
+export const adminUserPatch = z.object({
+  name: text(100).optional(),
+  shopName: optionalText(150),
+  phone: phone.optional(),
+  address: optionalText(2000),
+  status: z.enum(['ACTIVE', 'PENDING', 'SUSPENDED']).optional(),
+}).strict().refine(v => Object.keys(v).length > 0)
 export const packagingTypes = ['CARTON', 'PACK', 'SHRINK_WRAP', 'BOX', 'BAG', 'BOTTLE', 'CAN', 'BULK', 'OTHER'] as const
 const imageUrl = (max = 2000) => z.string().trim().max(max).refine(v => /^\/(?!\/)/.test(v) || /^https?:\/\//i.test(v), 'نشانی تصویر نامعتبر است')
 export const listing = z.object({

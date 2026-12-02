@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { fail, hashPassword, verifyPassword, hashToken, newToken } from './security.js'
 import * as v from './validation.js'
 import { registerProductImageRoute } from './storage.js'
-import { publicProductWhere, userSelect, productInclude, orderInclude, jsonValue, atomic, createOrder, changeOrderStatus, vendorOrder } from './marketplace.js'
+import { publicProductWhere, availableProductWhere, userSelect, productInclude, orderInclude, jsonValue, atomic, createOrder, changeOrderStatus, vendorOrder } from './marketplace.js'
 import { buildCategoryTree, descendantIds, isCategoryCode, categoryCodeLevel, categoryCodeParent, nextCategoryCode, MAX_CATEGORY_DEPTH, type CategoryRow } from './categories.js'
 
 declare module 'fastify' { interface FastifyRequest { user: User | null; sessionHash: string | null } }
@@ -103,10 +103,10 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
       select: { id: true, name: true, slug: true, faName: true, enName: true, logo: true, _count: { select: { models: true } } },
     })
   })
-  const categoryTree = async (publicOnly: boolean) => {
+  const categoryTree = async (productWhere?: Prisma.ProductWhereInput) => {
     const rows = await db.category.findMany({
       orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
-      include: { _count: { select: { products: publicOnly ? { where: publicProductWhere } : true } } },
+      include: { _count: { select: { products: productWhere ? { where: productWhere } : true } } },
     })
     return buildCategoryTree(rows.map(row => ({
       id: row.id, parentId: row.parentId, code: row.code, name: row.name, slug: row.slug,
@@ -114,7 +114,7 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
       directProductCount: row._count.products,
     })))
   }
-  app.get('/api/categories', async () => categoryTree(true))
+  app.get('/api/categories', async () => categoryTree(publicProductWhere))
   const categoryScope = async (value: string): Promise<Prisma.ProductWhereInput> => {
     // Selecting a branch must include every nested sub-branch, not only the exact node.
     const rows = await db.category.findMany({ select: { id: true, parentId: true, slug: true, code: true } })
@@ -175,13 +175,13 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
   })
   // Homepage merchandising: deals, best sellers, newest, top brands and categories in one request.
   app.get('/api/home', async () => {
-    const rankedIds = await bestSellingIds(publicProductWhere)
+    const rankedIds = await bestSellingIds(availableProductWhere)
     const [deals, newest, bestPool, brandRows, categories] = await Promise.all([
-      db.product.findMany({ where: { AND: [publicProductWhere, { compareAt: { gt: db.product.fields.price } }] }, include: productInclude, orderBy: { createdAt: 'desc' }, take: 8 }),
-      db.product.findMany({ where: publicProductWhere, include: productInclude, orderBy: { createdAt: 'desc' }, take: 8 }),
-      db.product.findMany({ where: { AND: [publicProductWhere, { id: { in: rankedIds.slice(0, 24) } }] }, include: productInclude }),
-      db.product.groupBy({ by: ['brand'], where: publicProductWhere, _count: { brand: true }, orderBy: { _count: { brand: 'desc' } }, take: 12 }),
-      categoryTree(true),
+      db.product.findMany({ where: { AND: [availableProductWhere, { compareAt: { gt: db.product.fields.price } }] }, include: productInclude, orderBy: { createdAt: 'desc' }, take: 8 }),
+      db.product.findMany({ where: availableProductWhere, include: productInclude, orderBy: { createdAt: 'desc' }, take: 8 }),
+      db.product.findMany({ where: { AND: [availableProductWhere, { id: { in: rankedIds.slice(0, 24) } }] }, include: productInclude }),
+      db.product.groupBy({ by: ['brand'], where: availableProductWhere, _count: { brand: true }, orderBy: { _count: { brand: 'desc' } }, take: 12 }),
+      categoryTree(availableProductWhere),
     ])
     const bestSellers = rankedIds.slice(0, 8).map(id => bestPool.find(product => product.id === id)).filter(Boolean)
     return send({ deals, bestSellers, newest, brands: brandRows.map(row => ({ name: row.brand, count: row._count.brand })), categories: categories.filter(node => (node.productCount ?? 0) > 0).slice(0, 12) })
@@ -296,11 +296,11 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
       const { variantIds, images, image, ...data } = input
       const stockOnly = Object.keys(input).every(k => k === 'stock')
       const updates: Prisma.ProductUpdateInput = { ...data, ...(stockOnly ? {} : { status: 'PENDING' }), ...(variantIds ? { fitments: { create: variantIds.map(variantId => ({ variantId })) } } : {}) }
-      if (image !== undefined || images !== undefined) {
+      // A new cover keeps the rest of the gallery; a new gallery replaces it wholesale.
+      if (image !== undefined) updates.image = image
+      if (images !== undefined) {
         const cover = image ?? product.image
-        updates.image = cover
-        // The gallery is replaced wholesale: cover first, remaining images in order.
-        updates.images = { deleteMany: {}, create: galleryOf(cover, images ?? []).map((url, position) => ({ url, position })) }
+        updates.images = { deleteMany: {}, create: galleryOf(cover, images).map((url, position) => ({ url, position })) }
       }
       if (variantIds) await tx.productFitment.deleteMany({ where: { productId } })
       return tx.product.update({ where: { id: productId }, data: updates, include: productInclude })
@@ -311,27 +311,87 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
     return send(orders.map(o => vendorOrder(o, r.user!.id)))
   })
   app.patch('/api/vendor/orders/:id', vendorOnly, async r => send(vendorOrder(await changeOrderStatus(db, params(r), v.orderStatus.parse(r.body).status, r.user!.id), r.user!.id)))
+  // ------------------------------------------------------------------
+  // Dashboard analytics shared by the vendor and administrator consoles.
+  // Every query is bounded so the overview stays cheap on large catalogs.
+  // ------------------------------------------------------------------
+  const DASHBOARD_DAYS = 14
+  const dayStart = (value: Date) => { const copy = new Date(value); copy.setHours(0, 0, 0, 0); return copy }
+  const dayKey = (value: Date) => `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`
+  const dashboardWindowStart = () => { const start = dayStart(new Date()); start.setDate(start.getDate() - (DASHBOARD_DAYS - 1)); return start }
+  type SeriesItem = { price: Prisma.Decimal; quantity: number; status: string }
+  /** Daily order count and booked sales for the trailing window, oldest first. */
+  const buildSeries = (orders: { createdAt: Date; items: SeriesItem[] }[]) => {
+    const start = dashboardWindowStart()
+    const buckets = new Map<string, { date: string; orders: number; revenue: number }>()
+    for (let index = 0; index < DASHBOARD_DAYS; index++) {
+      const day = new Date(start); day.setDate(start.getDate() + index)
+      buckets.set(dayKey(day), { date: dayKey(day), orders: 0, revenue: 0 })
+    }
+    for (const order of orders) {
+      const bucket = buckets.get(dayKey(new Date(order.createdAt)))
+      if (!bucket) continue
+      bucket.orders += 1
+      for (const item of order.items) if (item.status !== 'CANCELLED') bucket.revenue += Number(item.price) * item.quantity
+    }
+    return [...buckets.values()]
+  }
+  const topProductsOf = (items: { productId: string; name: string; price: Prisma.Decimal; quantity: number }[], take = 5) => {
+    const grouped = new Map<string, { id: string; name: string; sold: number; revenue: number }>()
+    for (const item of items) {
+      const entry = grouped.get(item.productId) ?? { id: item.productId, name: item.name, sold: 0, revenue: 0 }
+      entry.sold += item.quantity
+      entry.revenue += Number(item.price) * item.quantity
+      grouped.set(item.productId, entry)
+    }
+    return [...grouped.values()].sort((a, b) => b.revenue - a.revenue).slice(0, take)
+  }
+  const countStatuses = (groups: { status: string; _count: { _all: number } }[]) => Object.fromEntries(groups.map(group => [group.status, group._count._all]))
+  const queueProductSelect = { id: true, name: true, sku: true, price: true, image: true, updatedAt: true, vendor: { select: { name: true, shopName: true } } } as const
+  const lowStockSelect = { id: true, name: true, sku: true, stock: true, image: true } as const
+
   app.get('/api/vendor/dashboard', vendorOnly, async r => {
     const vendorId = r.user!.id
-    const [products, orders, lowStock, revenue, recentOrders] = await Promise.all([
-      db.product.count({ where: { vendorId } }), db.order.count({ where: { items: { some: { vendorId } } } }), db.product.count({ where: { vendorId, stock: { lte: 5 } } }),
-      db.orderItem.findMany({ where: { vendorId, status: 'DELIVERED' }, select: { price: true, quantity: true } }),
+    const [products, orders, lowStock, deliveredItems, recentOrders, pendingProducts, pendingItems, lowStockItems, statusGroups, windowOrders] = await Promise.all([
+      db.product.count({ where: { vendorId } }),
+      db.order.count({ where: { items: { some: { vendorId } } } }),
+      db.product.count({ where: { vendorId, stock: { lte: 5 } } }),
+      db.orderItem.findMany({ where: { vendorId, status: 'DELIVERED' }, select: { productId: true, name: true, price: true, quantity: true } }),
       db.order.findMany({ where: { items: { some: { vendorId } } }, take: 5, orderBy: { createdAt: 'desc' }, include: orderInclude }),
+      db.product.count({ where: { vendorId, status: 'PENDING' } }),
+      db.product.findMany({ where: { vendorId, status: 'PENDING' }, take: 6, orderBy: { updatedAt: 'desc' }, select: queueProductSelect }),
+      db.product.findMany({ where: { vendorId, stock: { lte: 5 } }, take: 5, orderBy: { stock: 'asc' }, select: lowStockSelect }),
+      db.orderItem.groupBy({ by: ['status'], where: { vendorId }, _count: { _all: true } }),
+      db.order.findMany({ where: { items: { some: { vendorId } }, createdAt: { gte: dashboardWindowStart() } }, select: { createdAt: true, items: { select: { price: true, quantity: true, status: true, vendorId: true } } } }),
     ])
-    return send({ stats: { products, orders, lowStock, revenue: revenue.reduce((s, i) => s.add(i.price.mul(i.quantity)), new Prisma.Decimal(0)) }, recentOrders: recentOrders.map(o => vendorOrder(o, vendorId)) })
+    const revenue = deliveredItems.reduce((sum, item) => sum.add(item.price.mul(item.quantity)), new Prisma.Decimal(0))
+    const series = buildSeries(windowOrders.map(order => ({ createdAt: order.createdAt, items: order.items.filter(item => item.vendorId === vendorId) })))
+    return send({
+      stats: { products, orders, lowStock, revenue, pendingProducts },
+      series,
+      statusCounts: countStatuses(statusGroups),
+      recentOrders: recentOrders.map(order => vendorOrder(order, vendorId)),
+      pending: pendingItems.map(item => ({ id: item.id, name: item.name, sku: item.sku, price: item.price, image: item.image, updatedAt: item.updatedAt, owner: item.vendor?.shopName || item.vendor?.name || '' })),
+      lowStockItems,
+      topProducts: topProductsOf(deliveredItems),
+      approvals: [],
+    })
   })
 
   app.get('/api/admin/users', adminOnly, async () => db.user.findMany({ select: userSelect, orderBy: { createdAt: 'desc' } }))
   app.patch('/api/admin/users/:id', adminOnly, async r => {
-    const userId = params(r), { status } = z.object({ status: z.enum(['ACTIVE', 'PENDING', 'SUSPENDED']) }).strict().parse(r.body)
+    const userId = params(r), input = v.adminUserPatch.parse(r.body)
     return atomic(db, async tx => {
       const user = await tx.user.findUnique({ where: { id: userId } })
       if (!user) return fail(404, 'کاربر پیدا نشد')
-      // Administrators cannot be disabled via this public-facing management API.
-      if (user.role === 'ADMIN') fail(403, 'تغییر وضعیت مدیر از این مسیر مجاز نیست')
-      if (user.role !== 'VENDOR' && status === 'PENDING') fail(400, 'وضعیت در انتظار فقط برای فروشنده مجاز است')
-      const result = await tx.user.update({ where: { id: userId }, data: { status }, select: userSelect })
-      if (status !== 'ACTIVE') await tx.session.deleteMany({ where: { userId } })
+      // Administrators manage their own details through /api/account.
+      if (user.role === 'ADMIN') fail(403, 'تغییر حساب مدیر از این مسیر مجاز نیست')
+      if (input.shopName !== undefined && user.role !== 'VENDOR') fail(403, 'نام فروشگاه فقط برای فروشنده مجاز است')
+      // PENDING only makes sense for a vendor waiting on approval.
+      if (input.status === 'PENDING' && user.role !== 'VENDOR') fail(400, 'وضعیت در انتظار فقط برای فروشنده مجاز است')
+      const { status, ...profile } = input
+      const result = await tx.user.update({ where: { id: userId }, data: { ...profile, ...(status ? { status } : {}) }, select: userSelect })
+      if (status && status !== 'ACTIVE') await tx.session.deleteMany({ where: { userId } })
       return result
     })
   })
@@ -348,25 +408,74 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
     reply.code(201); return send(result)
   })
   app.patch('/api/admin/products/:id', adminOnly, async r => {
-    const { status } = z.object({ status: z.enum(['ACTIVE', 'PENDING', 'REJECTED']) }).strict().parse(r.body)
+    const productId = params(r)
+    const body = (r.body ?? {}) as Record<string, unknown>
+    // The console queues send `{ status }` alone; that stays a moderation shortcut.
+    if (Object.keys(body).length === 1 && 'status' in body) {
+      const { status } = z.object({ status: z.enum(['ACTIVE', 'PENDING', 'REJECTED']) }).strict().parse(body)
+      return send(await atomic(db, async tx => {
+        const product = await tx.product.findUnique({ where: { id: productId }, include: { vendor: true } })
+        if (!product) return fail(404, 'کالا پیدا نشد')
+        if (status === 'ACTIVE' && product.vendor && (product.vendor.status !== 'ACTIVE' || product.vendor.role !== 'VENDOR')) fail(409, 'ابتدا فروشنده را تأیید کنید')
+        return tx.product.update({ where: { id: product.id }, data: { status }, include: productInclude })
+      }))
+    }
+    // Full edit: administrators may correct any listing, including store-owned
+    // ones, without sending it back through moderation.
+    const input = v.listingPatch.parse(body)
     return send(await atomic(db, async tx => {
-      const product = await tx.product.findUnique({ where: { id: params(r) }, include: { vendor: true } })
+      const product = await tx.product.findUnique({ where: { id: productId } })
       if (!product) return fail(404, 'کالا پیدا نشد')
-      if (status === 'ACTIVE' && product.vendor && (product.vendor.status !== 'ACTIVE' || product.vendor.role !== 'VENDOR')) fail(409, 'ابتدا فروشنده را تأیید کنید')
-      return tx.product.update({ where: { id: product.id }, data: { status }, include: productInclude })
+      if (input.price !== undefined || input.compareAt !== undefined) {
+        const nextPrice = input.price ?? Number(product.price)
+        const nextCompareAt = input.compareAt !== undefined ? input.compareAt : (product.compareAt ? Number(product.compareAt) : null)
+        assertDiscount(nextPrice, nextCompareAt)
+      }
+      await validateRelations(tx, input)
+      const { variantIds, images, image, ...data } = input
+      const updates: Prisma.ProductUpdateInput = { ...data }
+      // A new cover keeps the rest of the gallery; a new gallery replaces it wholesale.
+      if (image !== undefined) updates.image = image
+      if (images !== undefined) {
+        const cover = image ?? product.image
+        updates.images = { deleteMany: {}, create: galleryOf(cover, images).map((url, position) => ({ url, position })) }
+      }
+      if (variantIds) {
+        await tx.productFitment.deleteMany({ where: { productId } })
+        updates.fitments = { create: variantIds.map(variantId => ({ variantId })) }
+      }
+      return tx.product.update({ where: { id: productId }, data: updates, include: productInclude })
     }))
   })
   app.get('/api/admin/orders', adminOnly, async () => send(await db.order.findMany({ include: orderInclude, orderBy: { createdAt: 'desc' } })))
   app.patch('/api/admin/orders/:id', adminOnly, async r => send(await changeOrderStatus(db, params(r), v.orderStatus.parse(r.body).status)))
   app.get('/api/admin/dashboard', adminOnly, async () => {
-    const [users, vendors, products, orders, pendingProducts, revenue, recentOrders] = await Promise.all([
+    const monthStart = new Date(Date.now() - 30 * 86400000)
+    const [users, vendors, products, orders, pendingProducts, lowStock, deliveredItems, recentOrders, pendingItems, lowStockItems, approvals, newUsers, statusGroups, windowOrders] = await Promise.all([
       db.user.count(), db.user.count({ where: { role: 'VENDOR' } }), db.product.count(), db.order.count(), db.product.count({ where: { status: 'PENDING' } }),
-      db.orderItem.findMany({ where: { status: 'DELIVERED' }, select: { price: true, quantity: true } }),
+      db.product.count({ where: { stock: { lte: 5 } } }),
+      db.orderItem.findMany({ where: { status: 'DELIVERED' }, select: { productId: true, name: true, price: true, quantity: true } }),
       db.order.findMany({ take: 5, orderBy: { createdAt: 'desc' }, include: orderInclude }),
+      db.product.findMany({ where: { status: 'PENDING' }, take: 6, orderBy: { updatedAt: 'desc' }, select: queueProductSelect }),
+      db.product.findMany({ where: { stock: { lte: 5 } }, take: 5, orderBy: { stock: 'asc' }, select: lowStockSelect }),
+      db.user.findMany({ where: { role: 'VENDOR', status: 'PENDING' }, take: 5, orderBy: { createdAt: 'desc' }, select: { id: true, name: true, shopName: true, phone: true } }),
+      db.user.count({ where: { createdAt: { gte: monthStart } } }),
+      db.order.groupBy({ by: ['status'], _count: { _all: true } }),
+      db.order.findMany({ where: { createdAt: { gte: dashboardWindowStart() } }, select: { createdAt: true, items: { select: { price: true, quantity: true, status: true } } } }),
     ])
-    return send({ stats: { users, vendors, products, orders, pendingProducts, revenue: revenue.reduce((s, i) => s.add(i.price.mul(i.quantity)), new Prisma.Decimal(0)) }, recentOrders })
+    const revenue = deliveredItems.reduce((sum, item) => sum.add(item.price.mul(item.quantity)), new Prisma.Decimal(0))
+    return send({
+      stats: { users, vendors, products, orders, pendingProducts, revenue, lowStock, newUsers },
+      series: buildSeries(windowOrders),
+      statusCounts: countStatuses(statusGroups),
+      recentOrders,
+      pending: pendingItems.map(item => ({ id: item.id, name: item.name, sku: item.sku, price: item.price, image: item.image, updatedAt: item.updatedAt, owner: item.vendor?.shopName || item.vendor?.name || 'فروشگاه پلاک ۲' })),
+      lowStockItems,
+      topProducts: topProductsOf(deliveredItems),
+      approvals,
+    })
   })
-  app.get('/api/admin/categories', adminOnly, async () => categoryTree(false))
+  app.get('/api/admin/categories', adminOnly, async () => categoryTree())
   app.get('/api/admin/categories/:id', adminOnly, async r => {
     const category = await db.category.findUnique({ where: { id: params(r) }, include: { children: true } })
     return category ?? fail(404, 'دسته‌بندی پیدا نشد')

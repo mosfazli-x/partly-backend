@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { type PrismaClient, Prisma } from '@prisma/client'
 import { buildApp } from '../src/app.js'
 import { hashToken, newToken } from '../src/security.js'
-import { publicProductWhere } from '../src/marketplace.js'
+import { publicProductWhere, availableProductWhere } from '../src/marketplace.js'
 
 test('HTTP contract: authorization, role boundaries, validation and Persian errors', async t => {
   const token = newToken()
@@ -120,6 +120,43 @@ test('product vehicle filters share one variant, preserve list options and parse
   assert.deepEqual(listQuery.where.AND[0], publicProductWhere)
   for (const params of ['makeId=', 'modelId=%20', 'year=1885', 'year=2101', 'year=2008.5', 'year=unknown', 'vehicleType=BUS']) {
     assert.equal((await app.inject({ url: `/api/products?${params}` })).statusCode, 400, params)
+  }
+})
+
+test('homepage merchandising hides categories and products that are not available for sale', async t => {
+  const productQueries: any[] = []
+  let categoryQuery: any
+  let brandQuery: any
+  const db = {
+    orderItem: { groupBy: async () => [] },
+    product: {
+      fields: { price: { field: 'price' } },
+      findMany: async (args: any) => { productQueries.push(args); return [] },
+      groupBy: async (args: any) => { brandQuery = args; return [] },
+    },
+    category: {
+      findMany: async (args: any) => {
+        categoryQuery = args
+        return [
+          { id: 'empty', parentId: null, code: '101', name: 'خالی', slug: 'empty', description: null, icon: null, sortOrder: 1, _count: { products: 0 } },
+          { id: 'full', parentId: null, code: '102', name: 'پر', slug: 'full', description: null, icon: null, sortOrder: 2, _count: { products: 3 } },
+        ]
+      },
+    },
+    $transaction: async (queries: any[]) => Promise.all(queries),
+  } as unknown as PrismaClient
+  const app = await buildApp({ db })
+  t.after(() => app.close())
+  const response = await app.inject({ url: '/api/home' })
+  assert.equal(response.statusCode, 200, response.body)
+  assert.deepEqual(response.json().categories.map((node: any) => node.slug), ['full'])
+  assert.deepEqual(categoryQuery.include._count.select.products, { where: availableProductWhere })
+  assert.deepEqual(brandQuery.where, availableProductWhere)
+  assert.equal(productQueries.length, 3)
+  for (const query of productQueries) {
+    const where = JSON.stringify(query.where)
+    assert.match(where, /"stock":\{"gt":0\}/)
+    assert.match(where, /"status":"ACTIVE"/)
   }
 })
 

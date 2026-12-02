@@ -98,6 +98,35 @@ test('PostgreSQL integration: migrations, seed, auth, moderation, isolation and 
     await request('PATCH', '/admin/categories/' + child.id, admin.token, { name: 'لنت خودرو' })
   })
 
+  await t.test('administrators can correct registered listings and account details', async () => {
+    // Store-owned listings accept a full edit while keeping their status and sku.
+    const extra = await request('POST', '/admin/products', admin.token, { ...listing, name: 'کالای موقت', price: 300000, stock: 4 }, 201)
+    const edited = await request('PATCH', '/admin/products/' + extra.id, admin.token, {
+      name: 'کالای ویرایش‌شده', price: 320000, stock: 6, brand: 'برند نو', description: 'توضیح تازه',
+      categoryId: category.id, image: '/products/brake-pad.svg', variantIds: [],
+    })
+    assert.equal(edited.name, 'کالای ویرایش‌شده')
+    assert.equal(edited.price, 320000)
+    assert.equal(edited.stock, 6)
+    assert.equal(edited.brand, 'برند نو')
+    assert.equal(edited.status, 'ACTIVE')
+    assert.equal(edited.sku, extra.sku)
+    assert.equal(edited.fitments.length, 0)
+    // The status-only moderation shortcut still works on the same endpoint.
+    assert.equal((await request('PATCH', '/admin/products/' + extra.id, admin.token, { status: 'PENDING' })).status, 'PENDING')
+    await db.product.delete({ where: { id: extra.id } })
+
+    const updated = await request('PATCH', '/admin/users/' + vendor.user.id, admin.token, { name: 'فروشنده ویرایش‌شده', shopName: 'فروشگاه تازه', address: 'شیراز' })
+    assert.equal(updated.name, 'فروشنده ویرایش‌شده')
+    assert.equal(updated.shopName, 'فروشگاه تازه')
+    assert.equal(updated.address, 'شیراز')
+    assert.equal(updated.role, 'VENDOR')
+    assert.equal(updated.status, 'ACTIVE')
+    // Administrators stay protected and shopName is vendor-only.
+    await request('PATCH', '/admin/users/' + admin.user.id, admin.token, { name: 'دیگر' }, 403)
+    await request('PATCH', '/admin/users/' + customer.user.id, admin.token, { shopName: 'فروشگاه' }, 403)
+  })
+
   await t.test('category tree exposes inherited classification codes, validates ranges and filters entire branches', async () => {
     const tree = await request('GET', '/categories')
     const root = tree.find((item: any) => item.id === category.id)
