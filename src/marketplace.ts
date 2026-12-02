@@ -4,7 +4,9 @@ import { fail } from './security.js'
 import { checkout } from './validation.js'
 import type { z } from 'zod'
 
-export const publicProductWhere: Prisma.ProductWhereInput = { status: 'ACTIVE', OR: [{ vendorId: null }, { vendor: { is: { status: 'ACTIVE', role: 'VENDOR' } } }] }
+// Archived products stay in the database for order history but never appear in the catalog.
+export const liveProductWhere: Prisma.ProductWhereInput = { deletedAt: null }
+export const publicProductWhere: Prisma.ProductWhereInput = { ...liveProductWhere, status: 'ACTIVE', OR: [{ vendorId: null }, { vendor: { is: { status: 'ACTIVE', role: 'VENDOR' } } }] }
 export const availableProductWhere: Prisma.ProductWhereInput = { ...publicProductWhere, stock: { gt: 0 } }
 export const userSelect = { id: true, name: true, role: true, status: true, shopName: true, phone: true, address: true } as const
 export const vendorSelect = { id: true, name: true, shopName: true } as const
@@ -89,4 +91,33 @@ export function vendorOrder<T extends { items: { vendorId: string | null; price:
   // No other vendors' line items, totals, or buyer account details are exposed.
   const { user: _user, ...safe } = order as T & { user?: unknown }
   return { ...safe, items, status: aggregateStatus(items.map(i => i.status)), total: items.reduce((sum, i) => sum.add(i.price.mul(i.quantity)), new Prisma.Decimal(0)) }
+}
+
+/**
+ * Removes a product from the catalog.
+ * A product that was never ordered is deleted outright; one that appears in
+ * order history is archived instead so past orders keep a valid reference and
+ * financial records stay auditable. The returned `mode` tells the caller which
+ * happened so the UI can report it accurately.
+ */
+export async function deleteProduct(db: PrismaClient, productId: string, vendorId?: string) {
+  const product = await db.product.findFirst({
+    where: { id: productId, deletedAt: null, ...(vendorId ? { vendorId } : {}) },
+    select: { id: true },
+  })
+  if (!product) fail(404, 'کالا پیدا نشد')
+
+  // Images, fitments and specifications are removed by the schema cascades.
+  // The foreign key from OrderItem rejects the delete when order history exists,
+  // which is exactly the signal to archive rather than destroy the row.
+  try {
+    await db.product.delete({ where: { id: productId } })
+    return { id: productId, mode: 'deleted' as const, orderCount: 0 }
+  } catch (error) {
+    if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2003') throw error
+  }
+
+  const orderCount = await db.orderItem.count({ where: { productId } })
+  await db.product.update({ where: { id: productId }, data: { deletedAt: new Date() } })
+  return { id: productId, mode: 'archived' as const, orderCount }
 }

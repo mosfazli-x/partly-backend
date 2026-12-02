@@ -272,12 +272,16 @@ model Product {
   images       ProductImage[]
   fitments      ProductFitment[]
   specifications ProductSpecification[]
+  // Products referenced by orders are archived instead of hard-deleted so order
+  // history stays intact. Archived rows are hidden from every catalog surface.
+  deletedAt     DateTime?
   createdAt     DateTime        @default(now())
   updatedAt     DateTime        @updatedAt
   @@index([categoryId])
   @@index([brand])
   @@index([vendorId, status])
   @@index([status, createdAt])
+  @@index([deletedAt])
 }
 
 model ProductImage {

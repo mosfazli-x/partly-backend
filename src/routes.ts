@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { fail, hashPassword, verifyPassword, hashToken, newToken } from './security.js'
 import * as v from './validation.js'
 import { registerProductImageRoute } from './storage.js'
-import { publicProductWhere, availableProductWhere, userSelect, productInclude, orderInclude, jsonValue, atomic, createOrder, changeOrderStatus, vendorOrder } from './marketplace.js'
+import { publicProductWhere, availableProductWhere, liveProductWhere, userSelect, productInclude, orderInclude, jsonValue, atomic, createOrder, changeOrderStatus, vendorOrder, deleteProduct } from './marketplace.js'
 import { buildCategoryTree, descendantIds, isCategoryCode, categoryCodeLevel, categoryCodeParent, nextCategoryCode, MAX_CATEGORY_DEPTH, type CategoryRow } from './categories.js'
 
 declare module 'fastify' { interface FastifyRequest { user: User | null; sessionHash: string | null } }
@@ -80,7 +80,7 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
   })
   // Brand suggestions for the product form; custom brands are still accepted on save.
   app.get('/api/brands', async () => {
-    const rows = await db.product.findMany({ select: { brand: true }, distinct: ['brand'], orderBy: { brand: 'asc' } })
+    const rows = await db.product.findMany({ where: liveProductWhere, select: { brand: true }, distinct: ['brand'], orderBy: { brand: 'asc' } })
     return rows.map(row => row.brand)
   })
   app.get('/api/vehicle-types', async r => {    const { type } = z.object({ type: z.enum(['CAR', 'MOTORCYCLE', 'TRUCK']).optional() }).parse(r.query)
@@ -238,7 +238,7 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
     return fail(404, 'سفارش پیدا نشد')
   })
 
-  app.get('/api/vendor/products', vendorOnly, async r => send(await db.product.findMany({ where: { vendorId: r.user!.id }, include: productInclude, orderBy: { createdAt: 'desc' } })))
+  app.get('/api/vendor/products', vendorOnly, async r => send(await db.product.findMany({ where: { vendorId: r.user!.id, deletedAt: null }, include: productInclude, orderBy: { createdAt: 'desc' } })))
   const galleryOf = (cover: string, extras: string[] = []) => [cover, ...extras.filter(u => u !== cover)]
   const validateRelations = async (tx: Prisma.TransactionClient, input: { categoryId?: string; variantIds?: string[] }) => {
     if (input.categoryId && !await tx.category.findUnique({ where: { id: input.categoryId } })) fail(400, 'دسته‌بندی معتبر نیست')
@@ -284,7 +284,7 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
   app.patch('/api/vendor/products/:id', vendorOnly, async r => {
     const productId = params(r), input = v.listingPatch.parse(r.body)
     return send(await atomic(db, async tx => {
-      const product = await tx.product.findFirst({ where: { id: productId, vendorId: r.user!.id } })
+      const product = await tx.product.findFirst({ where: { id: productId, vendorId: r.user!.id, deletedAt: null } })
       if (!product) return fail(404, 'کالا پیدا نشد')
       if (input.price !== undefined || input.compareAt !== undefined) {
         const nextPrice = input.price ?? Number(product.price)
@@ -306,6 +306,7 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
       return tx.product.update({ where: { id: productId }, data: updates, include: productInclude })
     }))
   })
+  app.delete('/api/vendor/products/:id', vendorOnly, async r => send(await deleteProduct(db, params(r), r.user!.id)))
   app.get('/api/vendor/orders', vendorOnly, async r => {
     const orders = await db.order.findMany({ where: { items: { some: { vendorId: r.user!.id } } }, include: orderInclude, orderBy: { createdAt: 'desc' } })
     return send(orders.map(o => vendorOrder(o, r.user!.id)))
@@ -353,14 +354,14 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
   app.get('/api/vendor/dashboard', vendorOnly, async r => {
     const vendorId = r.user!.id
     const [products, orders, lowStock, deliveredItems, recentOrders, pendingProducts, pendingItems, lowStockItems, statusGroups, windowOrders] = await Promise.all([
-      db.product.count({ where: { vendorId } }),
+      db.product.count({ where: { vendorId, deletedAt: null } }),
       db.order.count({ where: { items: { some: { vendorId } } } }),
-      db.product.count({ where: { vendorId, stock: { lte: 5 } } }),
+      db.product.count({ where: { vendorId, deletedAt: null, stock: { lte: 5 } } }),
       db.orderItem.findMany({ where: { vendorId, status: 'DELIVERED' }, select: { productId: true, name: true, price: true, quantity: true } }),
       db.order.findMany({ where: { items: { some: { vendorId } } }, take: 5, orderBy: { createdAt: 'desc' }, include: orderInclude }),
-      db.product.count({ where: { vendorId, status: 'PENDING' } }),
-      db.product.findMany({ where: { vendorId, status: 'PENDING' }, take: 6, orderBy: { updatedAt: 'desc' }, select: queueProductSelect }),
-      db.product.findMany({ where: { vendorId, stock: { lte: 5 } }, take: 5, orderBy: { stock: 'asc' }, select: lowStockSelect }),
+      db.product.count({ where: { vendorId, deletedAt: null, status: 'PENDING' } }),
+      db.product.findMany({ where: { vendorId, deletedAt: null, status: 'PENDING' }, take: 6, orderBy: { updatedAt: 'desc' }, select: queueProductSelect }),
+      db.product.findMany({ where: { vendorId, deletedAt: null, stock: { lte: 5 } }, take: 5, orderBy: { stock: 'asc' }, select: lowStockSelect }),
       db.orderItem.groupBy({ by: ['status'], where: { vendorId }, _count: { _all: true } }),
       db.order.findMany({ where: { items: { some: { vendorId } }, createdAt: { gte: dashboardWindowStart() } }, select: { createdAt: true, items: { select: { price: true, quantity: true, status: true, vendorId: true } } } }),
     ])
@@ -395,7 +396,7 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
       return result
     })
   })
-  app.get('/api/admin/products', adminOnly, async () => send(await db.product.findMany({ include: productInclude, orderBy: { createdAt: 'desc' } })))
+  app.get('/api/admin/products', adminOnly, async () => send(await db.product.findMany({ where: { deletedAt: null }, include: productInclude, orderBy: { createdAt: 'desc' } })))
   // Store-owned catalog entries have no vendor, so they bypass vendor moderation.
   app.post('/api/admin/products', adminOnly, async (r, reply) => {
     const input = v.listing.parse(r.body)
@@ -414,7 +415,7 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
     if (Object.keys(body).length === 1 && 'status' in body) {
       const { status } = z.object({ status: z.enum(['ACTIVE', 'PENDING', 'REJECTED']) }).strict().parse(body)
       return send(await atomic(db, async tx => {
-        const product = await tx.product.findUnique({ where: { id: productId }, include: { vendor: true } })
+        const product = await tx.product.findFirst({ where: { id: productId, deletedAt: null }, include: { vendor: true } })
         if (!product) return fail(404, 'کالا پیدا نشد')
         if (status === 'ACTIVE' && product.vendor && (product.vendor.status !== 'ACTIVE' || product.vendor.role !== 'VENDOR')) fail(409, 'ابتدا فروشنده را تأیید کنید')
         return tx.product.update({ where: { id: product.id }, data: { status }, include: productInclude })
@@ -424,7 +425,7 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
     // ones, without sending it back through moderation.
     const input = v.listingPatch.parse(body)
     return send(await atomic(db, async tx => {
-      const product = await tx.product.findUnique({ where: { id: productId } })
+      const product = await tx.product.findFirst({ where: { id: productId, deletedAt: null } })
       if (!product) return fail(404, 'کالا پیدا نشد')
       if (input.price !== undefined || input.compareAt !== undefined) {
         const nextPrice = input.price ?? Number(product.price)
@@ -447,17 +448,18 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
       return tx.product.update({ where: { id: productId }, data: updates, include: productInclude })
     }))
   })
+  app.delete('/api/admin/products/:id', adminOnly, async r => send(await deleteProduct(db, params(r))))
   app.get('/api/admin/orders', adminOnly, async () => send(await db.order.findMany({ include: orderInclude, orderBy: { createdAt: 'desc' } })))
   app.patch('/api/admin/orders/:id', adminOnly, async r => send(await changeOrderStatus(db, params(r), v.orderStatus.parse(r.body).status)))
   app.get('/api/admin/dashboard', adminOnly, async () => {
     const monthStart = new Date(Date.now() - 30 * 86400000)
     const [users, vendors, products, orders, pendingProducts, lowStock, deliveredItems, recentOrders, pendingItems, lowStockItems, approvals, newUsers, statusGroups, windowOrders] = await Promise.all([
-      db.user.count(), db.user.count({ where: { role: 'VENDOR' } }), db.product.count(), db.order.count(), db.product.count({ where: { status: 'PENDING' } }),
-      db.product.count({ where: { stock: { lte: 5 } } }),
+      db.user.count(), db.user.count({ where: { role: 'VENDOR' } }), db.product.count({ where: liveProductWhere }), db.order.count(), db.product.count({ where: { deletedAt: null, status: 'PENDING' } }),
+      db.product.count({ where: { deletedAt: null, stock: { lte: 5 } } }),
       db.orderItem.findMany({ where: { status: 'DELIVERED' }, select: { productId: true, name: true, price: true, quantity: true } }),
       db.order.findMany({ take: 5, orderBy: { createdAt: 'desc' }, include: orderInclude }),
-      db.product.findMany({ where: { status: 'PENDING' }, take: 6, orderBy: { updatedAt: 'desc' }, select: queueProductSelect }),
-      db.product.findMany({ where: { stock: { lte: 5 } }, take: 5, orderBy: { stock: 'asc' }, select: lowStockSelect }),
+      db.product.findMany({ where: { deletedAt: null, status: 'PENDING' }, take: 6, orderBy: { updatedAt: 'desc' }, select: queueProductSelect }),
+      db.product.findMany({ where: { deletedAt: null, stock: { lte: 5 } }, take: 5, orderBy: { stock: 'asc' }, select: lowStockSelect }),
       db.user.findMany({ where: { role: 'VENDOR', status: 'PENDING' }, take: 5, orderBy: { createdAt: 'desc' }, select: { id: true, name: true, shopName: true, phone: true } }),
       db.user.count({ where: { createdAt: { gte: monthStart } } }),
       db.order.groupBy({ by: ['status'], _count: { _all: true } }),
@@ -475,7 +477,7 @@ export async function marketplaceRoutes(app: FastifyInstance, db: PrismaClient) 
       approvals,
     })
   })
-  app.get('/api/admin/categories', adminOnly, async () => categoryTree())
+  app.get('/api/admin/categories', adminOnly, async () => categoryTree(liveProductWhere))
   app.get('/api/admin/categories/:id', adminOnly, async r => {
     const category = await db.category.findUnique({ where: { id: params(r) }, include: { children: true } })
     return category ?? fail(404, 'دسته‌بندی پیدا نشد')

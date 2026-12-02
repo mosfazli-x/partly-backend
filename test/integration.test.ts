@@ -252,6 +252,40 @@ test('PostgreSQL integration: migrations, seed, auth, moderation, isolation and 
     assert.equal((await db.product.findUniqueOrThrow({ where: { id: product.id } })).stock, 1)
   })
 
+  await t.test('deleting a product is permanent unless orders reference it, then it is archived', async () => {
+    // An unordered listing is removed outright, together with its catalog data.
+    const spare = await request('POST', '/admin/products', admin.token, { ...listing, name: 'کالای حذفی', price: 120000, stock: 2 }, 201)
+    const deleted = await request('DELETE', '/admin/products/' + spare.id, admin.token)
+    assert.equal(deleted.mode, 'deleted')
+    assert.equal(await db.product.count({ where: { id: spare.id } }), 0)
+    await request('DELETE', '/admin/products/' + spare.id, admin.token, undefined, 404)
+
+    // A listing with order history is archived so the order snapshot stays valid.
+    const ordered = await request('POST', '/admin/products', admin.token, { ...listing, name: 'کالای سفارش‌شده', price: 140000, stock: 3 }, 201)
+    const placed = await request('POST', '/orders', customer.token, { ...shipping, items: [{ productId: ordered.id, quantity: 2 }] }, 201)
+    const archived = await request('DELETE', '/admin/products/' + ordered.id, admin.token)
+    assert.equal(archived.mode, 'archived')
+    assert.equal(archived.orderCount, 1)
+    assert.ok((await db.product.findUniqueOrThrow({ where: { id: ordered.id } })).deletedAt)
+
+    // Archived rows leave every catalog surface but keep the order intact.
+    const adminList = await request('GET', '/admin/products', admin.token)
+    assert.equal(adminList.some((item: any) => item.id === ordered.id), false)
+    const publicList = await request('GET', '/products?limit=100')
+    assert.equal(publicList.products.some((item: any) => item.id === ordered.id), false)
+    await request('GET', '/products/' + ordered.slug, undefined, undefined, 404)
+    const kept = await request('GET', '/orders/' + placed.id, customer.token)
+    assert.equal(kept.items[0].name, 'کالای سفارش‌شده')
+    assert.equal(kept.total, 280000)
+    const dashboard = await request('GET', '/admin/dashboard', admin.token)
+    assert.equal(dashboard.stats.products, await db.product.count({ where: { deletedAt: null } }))
+
+    // Archived rows reject further edits and deletes, and vendors cannot delete.
+    await request('PATCH', '/admin/products/' + ordered.id, admin.token, { status: 'ACTIVE' }, 404)
+    await request('DELETE', '/admin/products/' + ordered.id, admin.token, undefined, 404)
+    await request('DELETE', '/vendor/products/' + product.id, customer.token, undefined, 403)
+  })
+
   await t.test('suspension hides active products and revokes sessions; legacy products remain public', async () => {
     await request('PATCH', '/admin/users/' + vendor.user.id, admin.token, { status: 'SUSPENDED' })
     await request('GET', '/auth/me', vendor.token, undefined, 401)
